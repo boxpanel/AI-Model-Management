@@ -147,6 +147,7 @@ def main() -> int:
             "YOLO11": "yolo11n.pt",
             "YOLOv8": "yolov8n.pt",
             "YOLOv5": "yolov5nu.pt",
+            "YOLO26": "yolo26n.pt",
         }
         weights = model_weights.get(config.get("model_version", "YOLO11"), "yolo11n.pt")
 

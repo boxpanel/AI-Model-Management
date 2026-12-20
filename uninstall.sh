@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # VisionLab 删除程序
 # 停止服务并删除：虚拟环境、数据库、端口配置、训练输出与数据集
-# 注意：Conda 训练环境（YOLOv11 / YOLOv8 / YOLOv5）不会自动删除，删除方式见下方提示
+# 注意：Conda 训练环境（YOLOv11 / YOLOv8 / YOLOv5 / YOLO26）不会自动删除，删除方式见下方提示
 set -e
 # readlink -f 解析软链接真实路径，保证通过全局命令 visionlab-uninstall 执行时 SCRIPT_DIR 指向仓库目录
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -62,3 +62,4 @@ echo " 如需删除 Conda 训练环境（可选）："
 echo "   conda env remove -n YOLOv11 -y"
 echo "   conda env remove -n YOLOv8 -y"
 echo "   conda env remove -n YOLOv5 -y"
+echo "   conda env remove -n YOLO26 -y"

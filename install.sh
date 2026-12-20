@@ -9,7 +9,7 @@
 # 安装内容：
 #   - Web 服务依赖 → 项目 venv 虚拟环境（requirements-server.txt）
 #   - Miniconda（系统无 conda 时自动安装）
-#   - 训练 Conda 环境 YOLOv11 / YOLOv8 / YOLOv5（各自安装 requirements.txt，Python 3.11）
+#   - 训练 Conda 环境 YOLOv11 / YOLOv8 / YOLOv5 / YOLO26（各自安装 requirements.txt，Python 3.11）
 #   - rknn-toolkit2 → 各训练 Conda 环境（可选）
 # ============================================================
 set -e
@@ -160,7 +160,8 @@ else
 fi
 
 # ---------- 4. 创建并配置训练 Conda 环境 ----------
-MODEL_ENVS=("YOLOv11" "YOLOv8" "YOLOv5")
+# YOLO26 为「云端管理」（采集 → 标注 → 训练）固定使用的模型环境（yolo26s.pt / yolo26s-plate-detect.pt）
+MODEL_ENVS=("YOLOv11" "YOLOv8" "YOLOv5" "YOLO26")
 echo "[4/6] 创建训练 Conda 环境（${MODEL_ENVS[*]}，Python 3.11）…"
 for ENV_NAME in "${MODEL_ENVS[@]}"; do
   if [ -z "$CONDA_BIN" ]; then
@@ -386,7 +387,7 @@ fi
 echo ""
 echo "  训练输出:   $SCRIPT_DIR/runs"
 echo "  数据集:     $SCRIPT_DIR/datasets"
-echo "  训练环境:   YOLOv11 / YOLOv8 / YOLOv5（Conda，Python 3.11）"
+echo "  训练环境:   YOLOv11 / YOLOv8 / YOLOv5 / YOLO26（Conda，Python 3.11）"
 echo "=========================================="
 
 # ---------- 配置开机自启（systemd） ----------

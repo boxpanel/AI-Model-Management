@@ -31,15 +31,16 @@ class ConvertManager:
         return self.converted_dir / f"{job_id}.json"
 
     def _resolve_python(self) -> str:
-        """转换子进程优先使用默认 Conda 环境（YOLOv11）的 Python；未找到时回退当前解释器。"""
+        """转换子进程优先使用 Conda 训练环境（云端管理模型为 YOLO26，其次 YOLOv11）；未找到时回退当前解释器。"""
         try:
             from .conda_env import get_conda_python, resolve_env_for_model
 
-            env_name = resolve_env_for_model("YOLOv11")
-            if env_name:
-                python_exe = get_conda_python(env_name)
-                if python_exe:
-                    return python_exe
+            for model_version in ("YOLO26", "YOLOv11"):
+                env_name = resolve_env_for_model(model_version)
+                if env_name:
+                    python_exe = get_conda_python(env_name)
+                    if python_exe:
+                        return python_exe
         except Exception:
             pass
         return sys.executable

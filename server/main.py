@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from .auth import auth_service, ensure_default_user
+from . import labeling
 from .database import Database
 from .datasets import DatasetService
 from .environment import get_environment
@@ -223,11 +224,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# 样本采集/标注/训练/模型下发（整合自 CCTV Radar Cloud），前缀 /api/label
+app.include_router(labeling.router)
+
 
 @app.on_event("startup")
 async def on_startup() -> None:
     manager.set_event_loop(asyncio.get_running_loop())
     manager.recover()
+    # 初始化标注库（建表 + 登记 models 目录下已有权重）
+    labeling.startup(db)
     # 确保默认管理员账号存在（install.sh 或首次启动创建）
     created_pwd = ensure_default_user(db)
     if created_pwd:
@@ -366,10 +372,47 @@ async def user_delete(username: str, authorization: str | None = Header(default=
 
 
 # 业务接口鉴权：除登录/健康检查外，所有 /api/ 请求都需要 Bearer Token
+# 例外：边缘客户端（cctv 设备）上报/拉取模型的接口，改用 X-Cloud-Token 校验
+_DEVICE_POST_PATHS = ("/api/label/samples", "/api/label/devices/model")
+
+
+def _is_device_path(path: str, method: str) -> bool:
+    if method == "POST" and path in _DEVICE_POST_PATHS:
+        return True
+    if method == "GET":
+        if path == "/api/label/models/latest":
+            return True
+        if path.startswith("/api/label/models/") and path.endswith("/download"):
+            return True
+    return False
+
+
+def _is_image_path(path: str, method: str) -> bool:
+    """样本图片：<img> 标签无法携带 Authorization 头，改用 ?token= 校验。"""
+    return method == "GET" and path.startswith("/api/label/samples/") and path.endswith(("/image", "/image/enhanced"))
+
+
 @app.middleware("http")
 async def auth_middleware(request: Any, call_next: Any) -> Any:
     path = request.url.path
     if path.startswith("/api/") and path not in ("/api/login", "/api/health"):
+        if _is_device_path(path, request.method):
+            # 设备侧接口：配置了 CLOUD_TOKEN 时校验 X-Cloud-Token；
+            # 管理页面（浏览器下载/预览）可改用 Bearer 或 ?token= 访问
+            if not labeling.CLOUD_TOKEN or request.headers.get("X-Cloud-Token", "") == labeling.CLOUD_TOKEN:
+                return await call_next(request)
+            token = request.query_params.get("token", "")
+            auth_header = request.headers.get("authorization", "")
+            if (token and auth_service.validate_token(token)) or (
+                auth_header.startswith("Bearer ") and auth_service.validate_token(auth_header[7:].strip())
+            ):
+                return await call_next(request)
+            return JSONResponse(status_code=401, content={"detail": "invalid cloud token"})
+        if _is_image_path(path, request.method):
+            token = request.query_params.get("token", "")
+            if not token or not auth_service.validate_token(token):
+                return JSONResponse(status_code=401, content={"detail": "登录已过期"})
+            return await call_next(request)
         auth_header = request.headers.get("authorization", "")
         if not auth_header.startswith("Bearer "):
             return JSONResponse(status_code=401, content={"detail": "未登录"})
@@ -385,7 +428,9 @@ async def health() -> dict[str, str]:
 
 @app.get("/api/environment", response_model=EnvironmentResponse)
 async def environment(model: str = "YOLOv11") -> EnvironmentResponse:
-    return get_environment(model, db.get_setting("active_conda_env"))
+    # 按当前所选模型解析对应 Conda 环境；不能沿用旧模型存下的 active_conda_env，
+    # 否则切到 YOLO26 后「运行环境」仍会显示上一个模型的环境
+    return get_environment(model, "")
 
 
 @app.post("/api/environment/activate", response_model=EnvironmentResponse)
@@ -394,8 +439,8 @@ async def environment_activate(model: str = "YOLOv11") -> EnvironmentResponse:
     from .conda_env import resolve_env_for_model
 
     env_name = resolve_env_for_model(model, "")
-    if env_name:
-        db.set_setting("active_conda_env", env_name)
+    # 未找到对应环境时清空，避免设置里残留上一个模型的环境
+    db.set_setting("active_conda_env", env_name or "")
     return get_environment(model, env_name or "")
 
 

@@ -20,6 +20,7 @@ MODEL_WEIGHTS = {
     "YOLO11": "yolo11n.pt",
     "YOLOv8": "yolov8n.pt",
     "YOLOv5": "yolov5nu.pt",
+    "YOLO26": "yolo26n.pt",
 }
 
 def _cpu_model() -> str:

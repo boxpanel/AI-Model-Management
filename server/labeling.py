@@ -1,0 +1,769 @@
+# -*- coding: utf-8 -*-
+"""样本采集 / 人工标注 / 训练 / 模型下发（整合自 CCTV Radar Cloud）。
+
+挂载前缀 /api/label，避免与平台原有 /api/models、/api/health 冲突。
+设备侧上报接口（samples / devices/model / models/latest / models/{v}/download）
+由 main.py 的鉴权中间件放行，或校验 X-Cloud-Token。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import cv2
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
+
+from . import label_rules as rules, label_sr as sr, label_store as store
+
+log = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+ENHANCED_DIR = store.DATA_DIR / "enhanced"
+CLOUD_TOKEN = os.getenv("CLOUD_TOKEN", "").strip()
+THREADS = int(os.getenv("CLOUD_THREADS", "64"))
+_latest_cache: dict[str, tuple[float, dict]] = {}
+_latest_lock = threading.Lock()
+
+router = APIRouter(prefix="/api/label", tags=["label"])
+
+_db = None
+
+
+def startup(db=None) -> None:
+    """在平台启动时调用：建表 + 扫描 models 目录登记权重。"""
+    global _db
+    _db = db
+    store.init_db()
+    try:
+        seed = store.seed_models_from_dir()
+        if seed.get("registered"):
+            with _latest_lock:
+                _latest_cache.clear()
+            log.info("标注平台模型 seed 完成：%s", seed)
+    except Exception as exc:
+        log.warning("标注平台模型 seed 失败: %s", exc)
+
+
+def _check_token(request: Request) -> None:
+    """设置了 CLOUD_TOKEN 时，写操作需带 X-Cloud-Token。"""
+    if not CLOUD_TOKEN:
+        return
+    if request.headers.get("X-Cloud-Token", "") != CLOUD_TOKEN:
+        raise HTTPException(status_code=401, detail="invalid cloud token")
+
+
+def _normalize_text(text: str) -> str:
+    return "".join(ch for ch in (text or "").strip().upper() if not ch.isspace())
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",")[0].strip()[:64]
+    return (request.client.host if request.client else "")[:64]
+
+
+def _clean_boxes(raw) -> list[dict]:
+    """校验并清洗检测框：cls 必须在类别表内，bbox 为归一化 [x, y, w, h]。"""
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail="boxes 必须是数组")
+    allowed = {c["name"] for c in store.list_det_classes("det")}
+    out: list[dict] = []
+    for item in raw[:200]:
+        if not isinstance(item, dict):
+            continue
+        cls = str(item.get("cls") or "").strip()
+        if cls not in allowed:
+            continue
+        bbox = item.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            continue
+        try:
+            x, y, w, h = (float(v) for v in bbox)
+        except (TypeError, ValueError):
+            continue
+        x = max(0.0, min(x, 1.0))
+        y = max(0.0, min(y, 1.0))
+        w = max(0.0, min(w, 1.0 - x))
+        h = max(0.0, min(h, 1.0 - y))
+        if w <= 0.001 or h <= 0.001:
+            continue
+        out.append({"cls": cls, "bbox": [round(x, 5), round(y, 5), round(w, 5), round(h, 5)]})
+    return out
+
+
+def _clean_plate_boxes(raw) -> list[dict]:
+    """车牌检测（YOLO-pose）标注：cls 单/双层，bbox 归一化，quad 四角点。"""
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail="boxes 必须是数组")
+    out: list[dict] = []
+    for item in raw[:50]:
+        if not isinstance(item, dict):
+            continue
+        cls = str(item.get("cls") or "").strip()
+        if cls not in rules.PLATE_DET_CLASSES:
+            continue
+        bbox = item.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            continue
+        try:
+            x, y, w, h = (float(v) for v in bbox)
+        except (TypeError, ValueError):
+            continue
+        x = max(0.0, min(x, 1.0))
+        y = max(0.0, min(y, 1.0))
+        w = max(0.0, min(w, 1.0 - x))
+        h = max(0.0, min(h, 1.0 - y))
+        if w <= 0.001 or h <= 0.001:
+            continue
+        quad = item.get("quad")
+        pts: list[list[float]] = []
+        if isinstance(quad, (list, tuple)) and len(quad) == 4:
+            try:
+                for p in quad:
+                    if not isinstance(p, (list, tuple)) or len(p) != 2:
+                        raise ValueError
+                    pts.append([
+                        round(max(0.0, min(float(p[0]), 1.0)), 5),
+                        round(max(0.0, min(float(p[1]), 1.0)), 5),
+                    ])
+            except (TypeError, ValueError):
+                pts = []
+        if len(pts) != 4:
+            pts = [
+                [round(x, 5), round(y, 5)],
+                [round(x + w, 5), round(y, 5)],
+                [round(x + w, 5), round(y + h, 5)],
+                [round(x, 5), round(y + h, 5)],
+            ]
+        out.append({
+            "cls": cls,
+            "bbox": [round(x, 5), round(y, 5), round(w, 5), round(h, 5)],
+            "quad": pts,
+        })
+    return out
+
+
+def _sample_kind(value: str | None) -> str:
+    kind = (value or "rec").strip().lower()
+    if kind not in ("rec", "det", "pdet"):
+        raise HTTPException(status_code=400, detail="未知样本类型（仅支持 rec / det / pdet）")
+    return kind
+
+
+def _device_model_kind(value: str | None) -> str:
+    kind = (value or "").strip().lower()
+    if kind not in ("det", "pdet", "rec"):
+        raise HTTPException(status_code=400, detail="未知模型类型（仅支持 det / pdet / rec）")
+    return kind
+
+
+def _clean_device_model(device_id: str, kind: str, entry: dict) -> dict:
+    return {
+        "device_id": device_id,
+        "kind": kind,
+        "model_name": str(entry.get("model") or entry.get("model_name") or "").strip()[:128],
+        "sha256": str(entry.get("sha256") or "").strip().lower(),
+        "version": str(entry.get("version") or "").strip()[:128],
+    }
+
+
+# ---------- 概览 ----------
+
+@router.get("/health")
+def health() -> dict:
+    return {"ok": True, "counts": store.counts(), "running_job": store.running_job()}
+
+
+# ---------- 类别 ----------
+
+def _class_kind(value: str | None) -> str:
+    kind = (value or "det").strip().lower()
+    if kind not in store.CLASS_KINDS:
+        raise HTTPException(status_code=400, detail="类别只用于 det / pdet 模型")
+    return kind
+
+
+@router.get("/classes")
+def get_classes(kind: str = "det") -> dict:
+    k = _class_kind(kind)
+    return {"kind": k, "classes": store.list_det_classes(k)}
+
+
+@router.post("/classes")
+async def save_class(request: Request) -> dict:
+    _check_token(request)
+    data = await request.json()
+    kind = _class_kind(data.get("kind"))
+    name = str(data.get("name") or "").strip()
+    cn = str(data.get("cn") or "").strip()
+    if not name or len(name) > 32 or not name.replace("_", "").replace(" ", "").isalnum():
+        raise HTTPException(status_code=400, detail="类别名只能是英文、数字、下划线或空格")
+    if len(cn) > 16:
+        raise HTTPException(status_code=400, detail="中文名不能超过 16 个字")
+    if kind == "pdet" and name not in {c["name"] for c in store.list_det_classes("pdet")}:
+        raise HTTPException(status_code=400, detail="车牌检测类别固定为 single/double，只能改中文名")
+    store.upsert_det_class(name, cn, kind)
+    return {"ok": True, "kind": kind, "classes": store.list_det_classes(kind)}
+
+
+@router.delete("/classes/{name}")
+def remove_class(name: str, request: Request, kind: str = "det") -> dict:
+    _check_token(request)
+    k = _class_kind(kind)
+    if k == "pdet":
+        raise HTTPException(status_code=400, detail="车牌检测类别固定为 single/double，不能删除")
+    if not store.delete_det_class(name, k):
+        raise HTTPException(status_code=400, detail="内置类别不能删除")
+    return {"ok": True, "kind": k, "classes": store.list_det_classes(k)}
+
+
+# ---------- 样本 ----------
+
+@router.post("/samples")
+async def upload_sample(
+    request: Request,
+    file: UploadFile = File(...),
+    pred_text: str = Form(""),
+    pred_conf: float = Form(0.0),
+    pred_color: str = Form(""),
+    valid: bool = Form(False),
+    source: str = Form("auto"),
+    track_id: str = Form(""),
+    extra: str = Form(""),
+    correct_text: str = Form(""),
+    correct_color: str = Form(""),
+    device_id: str = Form(""),
+    kind: str = Form("rec"),
+    boxes: str = Form(""),
+    country: str = Form("CN"),
+) -> dict:
+    _check_token(request)
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="empty image")
+    if len(data) > 4 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="image too large")
+    kind = _sample_kind(kind)
+    tid = None
+    if track_id.strip():
+        try:
+            tid = int(track_id)
+        except ValueError:
+            tid = None
+    extra_obj: dict = {}
+    if extra.strip():
+        try:
+            extra_obj = json.loads(extra)
+        except ValueError:
+            extra_obj = {"raw": extra[:500]}
+
+    ctext = _normalize_text(correct_text)
+    ccolor = correct_color.strip()
+    status = "pending"
+    clean_boxes: list[dict] | None = None
+    if kind in ("det", "pdet"):
+        if boxes.strip():
+            try:
+                raw_boxes = json.loads(boxes)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="boxes 不是合法 JSON")
+            clean_boxes = _clean_plate_boxes(raw_boxes) if kind == "pdet" else _clean_boxes(raw_boxes)
+            if source == "correct":
+                status = "labeled"
+        ctext = ""
+        ccolor = ""
+    elif ctext:
+        if not rules.text_ok(ctext):
+            raise HTTPException(status_code=400, detail="纠正后的车牌格式不合法")
+        if ccolor and ccolor not in rules.COLORS:
+            raise HTTPException(status_code=400, detail="未知车牌颜色")
+        status = "labeled"
+
+    sample = await run_in_threadpool(
+        store.add_sample,
+        data,
+        pred_text=_normalize_text(pred_text),
+        pred_conf=pred_conf,
+        pred_color=pred_color.strip(),
+        valid=valid,
+        source=source or "auto",
+        track_id=tid,
+        extra=extra_obj,
+        correct_text=ctext,
+        correct_color=ccolor,
+        status=status,
+        device_id=device_id.strip()[:64],
+        client_ip=_client_ip(request),
+        kind=kind,
+        boxes=clean_boxes,
+        country=country,
+    )
+    return sample
+
+
+@router.get("/samples")
+def list_samples(status: str | None = None, limit: int = 200, offset: int = 0,
+                 device_id: str | None = None, kind: str = "rec",
+                 country: str | None = None) -> dict:
+    limit = max(1, min(int(limit), 500))
+    k = _sample_kind(kind)
+    c = store.normalize_country(country) if country else None
+    return {
+        "items": store.list_samples(status=status or None, limit=limit, offset=offset,
+                                    device_id=device_id or None, kind=k, country=c),
+        "counts": store.counts(kind=k, country=c),
+    }
+
+
+@router.get("/devices")
+def list_devices(limit: int = 500, kind: str | None = None,
+                 country: str | None = None) -> dict:
+    k = _sample_kind(kind) if kind else None
+    c = store.normalize_country(country) if country else None
+    return {"items": store.list_devices(limit=max(1, min(int(limit), 2000)), kind=k, country=c)}
+
+
+@router.post("/devices/model")
+async def report_device_model(request: Request) -> dict:
+    """设备上报当前加载的模型指纹（模型名 + 完整 sha256 + 版本）。"""
+    _check_token(request)
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是对象")
+    device_id = str(data.get("device_id") or "").strip()[:64]
+    if not device_id:
+        raise HTTPException(status_code=400, detail="缺少 device_id")
+    entries: list[dict] = []
+    models = data.get("models")
+    if isinstance(models, dict):
+        for raw_kind, entry in models.items():
+            kind = _device_model_kind(raw_kind)
+            if isinstance(entry, dict):
+                entries.append(_clean_device_model(device_id, kind, entry))
+    else:
+        kind = _device_model_kind(data.get("kind"))
+        entries.append(_clean_device_model(device_id, kind, data))
+    if not entries:
+        raise HTTPException(status_code=400, detail="没有可保存的模型记录")
+    for entry in entries:
+        await run_in_threadpool(
+            store.upsert_device_model,
+            entry["device_id"], entry["kind"],
+            model_name=entry["model_name"], sha256=entry["sha256"], version=entry["version"],
+        )
+    items = await run_in_threadpool(store.list_device_models, device_id)
+    return {"ok": True, "items": items}
+
+
+@router.get("/devices/models")
+def list_device_models(device_id: str | None = None) -> dict:
+    return {"items": store.list_device_models(device_id or None)}
+
+
+@router.get("/countries")
+def list_countries() -> dict:
+    return {"items": [{"code": c, "name": n} for c, n in store.COUNTRIES],
+            "default": store.DEFAULT_COUNTRY}
+
+
+@router.get("/samples/{sid}/image")
+def sample_image(sid: int) -> FileResponse:
+    sample = store.get_sample(sid)
+    if not sample:
+        raise HTTPException(status_code=404, detail="sample not found")
+    path = store.sample_image_path(sample)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="image missing")
+    return FileResponse(str(path), media_type="image/jpeg")
+
+
+@router.get("/samples/{sid}/image/enhanced")
+async def sample_image_enhanced(sid: int, model: str = "fast") -> FileResponse:
+    m = "strong" if model == "strong" else "fast"
+    sample = await run_in_threadpool(store.get_sample, sid)
+    if not sample:
+        raise HTTPException(status_code=404, detail="sample not found")
+    src = store.sample_image_path(sample)
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="image missing")
+    cache = _enhanced_path(sample, m)
+    if not cache.exists():
+        try:
+            await run_in_threadpool(_enhance_file, src, cache, m)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="image unreadable")
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+    return FileResponse(str(cache), media_type="image/jpeg")
+
+
+def _enhanced_path(sample: dict, model: str = "fast") -> Path:
+    stem = Path(sample["image"]).stem
+    name = f"{stem}.jpg" if model == "fast" else f"{stem}.{model}.jpg"
+    return ENHANCED_DIR / name
+
+
+_enh_lock = threading.Lock()
+
+
+def _enhance_file(src: Path, cache: Path, model: str = "fast") -> None:
+    with _enh_lock:
+        if cache.exists():
+            return
+        img = cv2.imread(str(src))
+        if img is None:
+            raise FileNotFoundError(str(src))
+        up = sr.upscale(img, model=model)
+        if up is None:
+            raise RuntimeError("超分模型不可用")
+        ENHANCED_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_name(f"{cache.stem}.{threading.get_ident()}.tmp.jpg")
+        ok = cv2.imwrite(str(tmp), up, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if not ok:
+            raise RuntimeError("修复结果写入失败")
+        os.replace(tmp, cache)
+
+
+@router.post("/samples/{sid}/label")
+async def label_sample(sid: int, request: Request) -> dict:
+    _check_token(request)
+    body = await request.json()
+    sample = await run_in_threadpool(store.get_sample, sid)
+    if not sample:
+        raise HTTPException(status_code=404, detail="sample not found")
+    if sample.get("kind") in ("det", "pdet"):
+        if "boxes" not in body:
+            raise HTTPException(status_code=400, detail="缺少检测框 boxes")
+        clean = (
+            _clean_plate_boxes(body.get("boxes"))
+            if sample.get("kind") == "pdet" else _clean_boxes(body.get("boxes"))
+        )
+        sample = await run_in_threadpool(
+            store.label_det_sample, sid, json.dumps(clean, ensure_ascii=False), "labeled"
+        )
+        return sample
+    text = _normalize_text(body.get("correct_text", ""))
+    color = (body.get("correct_color") or "").strip()
+    if not rules.text_ok(text):
+        raise HTTPException(status_code=400, detail="车牌格式不合法（需省份简称+字母+4~5位）")
+    if color and color not in rules.COLORS:
+        raise HTTPException(status_code=400, detail="未知车牌颜色")
+    sample = await run_in_threadpool(store.label_sample, sid, text, color, "labeled")
+    if not sample:
+        raise HTTPException(status_code=404, detail="sample not found")
+    return sample
+
+
+@router.post("/samples/{sid}/ignore")
+def ignore_sample(sid: int, request: Request) -> dict:
+    _check_token(request)
+    sample = store.get_sample(sid)
+    if not sample:
+        raise HTTPException(status_code=404, detail="sample not found")
+    if sample.get("kind") in ("det", "pdet"):
+        return store.set_sample_status(sid, "ignored")
+    return store.label_sample(sid, "", "", status="ignored")
+
+
+@router.post("/samples/{sid}/pending")
+def restore_sample(sid: int, request: Request) -> dict:
+    _check_token(request)
+    sample = store.get_sample(sid)
+    if not sample:
+        raise HTTPException(status_code=404, detail="sample not found")
+    if sample.get("kind") in ("det", "pdet"):
+        return store.set_sample_status(sid, "pending")
+    return store.label_sample(sid, "", "", status="pending")
+
+
+@router.delete("/samples/{sid}")
+def delete_sample(sid: int, request: Request) -> dict:
+    _check_token(request)
+    sample = store.get_sample(sid)
+    if not store.delete_sample(sid):
+        raise HTTPException(status_code=404, detail="sample not found")
+    if sample:
+        for m in sr.MODELS:
+            try:
+                _enhanced_path(sample, m).unlink(missing_ok=True)
+            except OSError:
+                pass
+    return {"ok": True}
+
+
+# ---------- 训练任务 ----------
+
+def _resolve_worker_env() -> tuple[str, str]:
+    """训练子进程使用的 Conda 环境与解释器：与平台训练一致，优先使用 Conda 训练环境，
+    未找到时回退到当前解释器（Web 服务 venv 需自带 torch/cv2 才能训练）。
+
+    云端管理固定使用 YOLO26 系列模型（yolo26s.pt / yolo26s-plate-detect.pt），
+    因此优先解析 YOLO26 环境，其次平台已激活环境，最后回退 YOLOv11 等通用训练环境。
+    返回 (环境名, Python 路径)，回退当前解释器时环境名为空。"""
+    try:
+        from .conda_env import get_conda_python, resolve_env_for_model
+
+        active = ""
+        if _db is not None:
+            active = _db.get_setting("active_conda_env", "")
+        candidates: list[str] = []
+        for model_version in ("YOLO26", "YOLO11"):
+            env_name = resolve_env_for_model(model_version)
+            if env_name and env_name not in candidates:
+                candidates.append(env_name)
+        if active and active not in candidates:
+            candidates.append(active)
+        for name in candidates:
+            python_exe = get_conda_python(name)
+            if python_exe:
+                return name, python_exe
+    except Exception as exc:
+        log.warning("解析训练环境失败，回退当前解释器: %s", exc)
+    return "", sys.executable
+
+
+def _resolve_worker_python() -> str:
+    return _resolve_worker_env()[1]
+
+
+@router.get("/train/python")
+def train_python() -> dict:
+    """训练子进程将使用的 Conda 环境与 Python（供页面提示用）。"""
+    env_name, exe = _resolve_worker_env()
+    return {"python": exe, "env": env_name, "fallback": not env_name}
+
+
+def _clean_device(raw) -> str:
+    """规范化训练设备：auto（默认自动选卡）/ cpu / 单卡 "0" / 多卡 "0,1"。"""
+    text = str(raw or "").strip().lower()
+    if text in ("", "auto"):
+        return "auto"
+    if text == "cpu":
+        return "cpu"
+    ids: list[str] = []
+    for part in text.split(","):
+        part = part.strip()
+        if part.isdigit() and part not in ids:
+            ids.append(part)
+    return ",".join(ids) if ids else "auto"
+
+
+@router.post("/train")
+async def start_train(request: Request) -> dict:
+    _check_token(request)
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    kind = _sample_kind(body.get("kind") or "rec")
+    country = store.normalize_country(body.get("country"))
+    if store.running_job():
+        raise HTTPException(status_code=409, detail="已有训练任务在运行")
+    labeled = store.labeled_samples(kind=kind, country=country)
+    if len(labeled) < 2:
+        tip = {
+            "det": "已标注检测样本不足（至少 2 条）",
+            "pdet": "已标注车牌检测样本不足（至少 2 条）",
+        }.get(kind, "已标注样本不足（至少 2 条）")
+        raise HTTPException(status_code=400, detail=f"{country} {tip}")
+
+    if kind in ("det", "pdet"):
+        params = {
+            "kind": kind,
+            "epochs": int(body.get("epochs", 20)),
+            "lr": float(body.get("lr", 1e-3)),
+            "batch_size": int(body.get("batch_size", 8)),
+            "imgsz": int(body.get("imgsz", 640)),
+            "val_ratio": float(body.get("val_ratio", 0.15)),
+            "seed": int(body.get("seed", 42)),
+            "version": str(body.get("version") or "").strip(),
+            "base_weights": str(body.get("base_weights") or "").strip(),
+            "device": _clean_device(body.get("device")),
+        }
+        params["epochs"] = max(1, min(params["epochs"], 200))
+        params["batch_size"] = max(1, min(params["batch_size"], 64))
+        params["imgsz"] = max(320, min(params["imgsz"], 1280))
+        params["val_ratio"] = max(0.0, min(params["val_ratio"], 0.5))
+        module = "server.label_train_det" if kind == "det" else "server.label_train_plate_det"
+    else:
+        params = {
+            "kind": "rec",
+            "epochs": int(body.get("epochs", 8)),
+            "lr": float(body.get("lr", 1e-4)),
+            "batch_size": int(body.get("batch_size", 16)),
+            "val_ratio": float(body.get("val_ratio", 0.15)),
+            "color_weight": float(body.get("color_weight", 0.2)),
+            "seed": int(body.get("seed", 42)),
+            "version": str(body.get("version") or "").strip(),
+            "device": _clean_device(body.get("device")),
+        }
+        params["epochs"] = max(1, min(params["epochs"], 100))
+        params["batch_size"] = max(1, min(params["batch_size"], 128))
+        params["val_ratio"] = max(0.0, min(params["val_ratio"], 0.5))
+        module = "server.label_train"
+
+    jid = store.create_job(params, country=country)
+    log_path = store.LOGS_DIR / f"job_{jid}.log"
+    store.LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    python_exe = _resolve_worker_python()
+    try:
+        with open(log_path, "ab") as lf:
+            subprocess.Popen(
+                [python_exe, "-m", module, "--job", str(jid)],
+                cwd=str(BASE_DIR),
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+    except Exception as exc:
+        store.update_job(jid, status="failed", error=f"启动训练进程失败: {exc}",
+                         finished_at=time.time())
+        raise HTTPException(status_code=500, detail=f"启动训练进程失败: {exc}")
+    return {"ok": True, "job_id": jid, "params": params}
+
+
+@router.get("/train/jobs")
+def list_jobs(limit: int = 20, country: str | None = None) -> dict:
+    c = store.normalize_country(country) if country else None
+    jobs = store.list_jobs(limit=max(1, min(int(limit), 100)), country=c)
+    for job in jobs:
+        job["log"] = _job_log(job, tail=2000)
+    return {"items": jobs, "running": store.running_job()}
+
+
+@router.get("/train/jobs/{jid}")
+def get_job(jid: int, tail: int = 4000) -> dict:
+    job = store.get_job(jid)
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    job["log"] = _job_log(job, tail=tail)
+    return job
+
+
+def _job_log(job: dict, tail: int = 4000) -> str:
+    path = store.LOGS_DIR / f"job_{job['id']}.log"
+    if path.exists():
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            return text[-tail:]
+        except OSError:
+            pass
+    return (job.get("log") or "")[-tail:]
+
+
+# ---------- 模型版本 ----------
+
+def _converted_artifacts(model: dict) -> list[dict]:
+    """列出该模型已转换出的其他格式产物（与源权重同目录、同名前缀的导出文件/目录）。"""
+    out: list[dict] = []
+    src = Path(str(model.get("path") or ""))
+    stem = src.stem
+    if not stem or not store.MODELS_DIR.exists():
+        return out
+    for entry in sorted(store.MODELS_DIR.iterdir()):
+        name = entry.name
+        if name == src.name or not (name.startswith(stem + ".") or name.startswith(stem + "_")):
+            continue
+        try:
+            rel = str(entry.relative_to(BASE_DIR)).replace("\\", "/")
+        except ValueError:
+            rel = str(entry)
+        out.append({"name": name, "path": rel, "is_dir": entry.is_dir()})
+    return out
+
+
+@router.get("/models")
+def list_models(kind: str | None = None) -> dict:
+    items = store.list_models(kind=kind or None)
+    for model in items:
+        model["converted"] = _converted_artifacts(model)
+    return {"items": items}
+
+
+@router.get("/models/latest")
+def latest_model(kind: str = "rec") -> dict:
+    now = time.time()
+    with _latest_lock:
+        hit = _latest_cache.get(kind)
+        if hit and now - hit[0] < 3.0:
+            return hit[1]
+    model = store.latest_model(kind=kind)
+    payload = {"model": None} if not model else {"model": model}
+    with _latest_lock:
+        _latest_cache[kind] = (now, payload)
+    return JSONResponse(payload)
+
+
+@router.get("/models/mismatch")
+def models_mismatch() -> dict:
+    return {"items": store.device_model_mismatch()}
+
+
+@router.post("/models/{version}/activate")
+def activate_model(version: str, request: Request) -> dict:
+    _check_token(request)
+    model = store.activate_model(version)
+    if not model:
+        raise HTTPException(status_code=404, detail="model not found")
+    with _latest_lock:
+        _latest_cache.clear()
+    return model
+
+
+@router.get("/models/{version}/download")
+def download_model(version: str) -> FileResponse:
+    model = store.get_model(version)
+    if not model:
+        raise HTTPException(status_code=404, detail="model not found")
+    path = Path(model["path"])
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="model file missing")
+    return FileResponse(str(path), filename=path.name, media_type="application/octet-stream")
+
+
+@router.post("/models/{version}/convert")
+async def convert_model(version: str, request: Request) -> dict:
+    """把云端训练产出的权重转换为其他推理格式（复用平台的模型转换子进程）。"""
+    _check_token(request)
+    model = store.get_model(version)
+    if not model:
+        raise HTTPException(status_code=404, detail="model not found")
+    src = Path(str(model.get("path") or ""))
+    if not src.exists() or not src.is_file():
+        raise HTTPException(status_code=404, detail="模型文件不存在")
+    if src.suffix.lower() != ".pt":
+        raise HTTPException(status_code=400, detail="仅 .pt 权重支持格式转换（车牌识别 rec 为自定义网络，不支持导出）")
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    from .main import converter
+    from .schemas import ConvertStartRequest
+
+    name = str(body.get("name") or "").strip() or src.stem
+    req = ConvertStartRequest(
+        path=str(src),
+        fmt=str(body.get("fmt") or "onnx").lower(),
+        imgsz=int(body.get("imgsz") or 640),
+        device=str(body.get("device") or "cpu"),
+        name=name,
+        output_dir=str(store.MODELS_DIR),
+    )
+    try:
+        return converter.start(req)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))

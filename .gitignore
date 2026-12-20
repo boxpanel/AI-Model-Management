@@ -6,3 +6,6 @@ __pycache__/
 venv/
 state/
 visionlab.db
+label_data/
+datasets/
+models/
