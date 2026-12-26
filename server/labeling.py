@@ -29,7 +29,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 ENHANCED_DIR = store.DATA_DIR / "enhanced"
 CLOUD_TOKEN = os.getenv("CLOUD_TOKEN", "").strip()
 THREADS = int(os.getenv("CLOUD_THREADS", "64"))
-_latest_cache: dict[str, tuple[float, dict]] = {}
+_latest_cache: dict[tuple, tuple[float, dict]] = {}
 _latest_lock = threading.Lock()
 
 router = APIRouter(prefix="/api/label", tags=["label"])
@@ -166,13 +166,30 @@ def _device_model_kind(value: str | None) -> str:
     return kind
 
 
-def _clean_device_model(device_id: str, kind: str, entry: dict) -> dict:
+def _infer_format_from_name(name: str) -> str:
+    lowered = (name or "").strip().lower()
+    for ext in (".rknn", ".onnx", ".engine", ".pth", ".pt"):
+        if lowered.endswith(ext):
+            return ext[1:]
+    return ""
+
+
+def _clean_device_model(device_id: str, kind: str, entry: dict,
+                        defaults: dict | None = None) -> dict:
+    """清洗设备上报的单条模型记录；缺省平台/后端字段回退到设备级上报值。"""
+    d = defaults or {}
+    model_name = str(entry.get("model") or entry.get("model_name") or "").strip()[:128]
+    fmt = str(entry.get("format") or "").strip().lower()[:16] or _infer_format_from_name(model_name)
     return {
         "device_id": device_id,
         "kind": kind,
-        "model_name": str(entry.get("model") or entry.get("model_name") or "").strip()[:128],
+        "model_name": model_name,
         "sha256": str(entry.get("sha256") or "").strip().lower(),
         "version": str(entry.get("version") or "").strip()[:128],
+        "format": fmt,
+        "backend": str(entry.get("backend") or d.get("backend") or "").strip().lower()[:32],
+        "platform": str(entry.get("platform") or d.get("platform") or "").strip().lower()[:32],
+        "accelerator": str(entry.get("accelerator") or d.get("accelerator") or "").strip().lower()[:32],
     }
 
 
@@ -334,7 +351,7 @@ def list_devices(limit: int = 500, kind: str | None = None,
 
 @router.post("/devices/model")
 async def report_device_model(request: Request) -> dict:
-    """设备上报当前加载的模型指纹（模型名 + 完整 sha256 + 版本）。"""
+    """设备上报当前加载的模型指纹与平台能力（模型名 + 完整 sha256 + 版本 + 平台/后端/格式）。"""
     _check_token(request)
     try:
         data = await request.json()
@@ -345,23 +362,41 @@ async def report_device_model(request: Request) -> dict:
     device_id = str(data.get("device_id") or "").strip()[:64]
     if not device_id:
         raise HTTPException(status_code=400, detail="缺少 device_id")
+    defaults = {
+        "platform": str(data.get("platform") or "").strip().lower()[:32],
+        "backend": str(data.get("backend") or "").strip().lower()[:32],
+        "accelerator": str(data.get("accelerator") or "").strip().lower()[:32],
+    }
     entries: list[dict] = []
     models = data.get("models")
     if isinstance(models, dict):
         for raw_kind, entry in models.items():
             kind = _device_model_kind(raw_kind)
             if isinstance(entry, dict):
-                entries.append(_clean_device_model(device_id, kind, entry))
+                entries.append(_clean_device_model(device_id, kind, entry, defaults))
     else:
         kind = _device_model_kind(data.get("kind"))
-        entries.append(_clean_device_model(device_id, kind, data))
+        entries.append(_clean_device_model(device_id, kind, data, defaults))
     if not entries:
         raise HTTPException(status_code=400, detail="没有可保存的模型记录")
+    if defaults["platform"] or defaults["backend"] or defaults["accelerator"]:
+        await run_in_threadpool(
+            store.upsert_device,
+            device_id,
+            platform=defaults["platform"],
+            backend=defaults["backend"],
+            accelerator=defaults["accelerator"],
+        )
     for entry in entries:
+        # 模型记录未带平台字段时，用设备级平台信息补齐
         await run_in_threadpool(
             store.upsert_device_model,
             entry["device_id"], entry["kind"],
             model_name=entry["model_name"], sha256=entry["sha256"], version=entry["version"],
+            platform=entry["platform"] or defaults["platform"],
+            backend=entry["backend"] or defaults["backend"],
+            accelerator=entry["accelerator"] or defaults["accelerator"],
+            format=entry["format"],
         )
     items = await run_in_threadpool(store.list_device_models, device_id)
     return {"ok": True, "items": items}
@@ -685,31 +720,250 @@ def _converted_artifacts(model: dict) -> list[dict]:
     return out
 
 
+def _load_artifact_meta(artifact: dict) -> dict | None:
+    """读取产物配套的 meta.json；文件不存在时返回 None。"""
+    raw = str(artifact.get("meta_path") or "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if not p.is_absolute():
+        p = BASE_DIR / p
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _source_model_meta(kind: str, imgsz: int = 640) -> dict:
+    """源权重（.pt/.pth）的 meta，供客户端校验输入尺寸与类别。"""
+    if kind == "rec":
+        return {
+            "input": [1, 3, rules.INPUT_H, rules.INPUT_W],
+            "mean": rules.MEAN,
+            "std": rules.STD,
+            "chars": len(rules.PLATE_CHARS),
+            "colors": len(rules.COLORS),
+        }
+    names = [c["name"] for c in store.list_det_classes(kind)] if kind in store.CLASS_KINDS else []
+    return {
+        "imgsz": int(imgsz or 640),
+        "num_classes": len(names),
+        "names": {str(i): n for i, n in enumerate(names)},
+    }
+
+
+def _source_weight_payload(model: dict, kind: str, fmt: str, platform: str, backend: str) -> dict:
+    """把 active 源权重记录整理为带格式/平台字段的返回结构（兼容旧字段）。"""
+    payload = dict(model)
+    suffix = Path(str(model.get("path") or "")).suffix.lower().lstrip(".")
+    payload["format"] = fmt or (suffix if suffix in ("pt", "pth") else "pt")
+    payload["platform"] = platform or "generic"
+    payload["quant"] = ""
+    payload["backend"] = backend or ""
+    try:
+        imgsz = int((model.get("metrics") or {}).get("imgsz") or 640)
+    except (TypeError, ValueError):
+        imgsz = 640
+    payload["meta"] = _source_model_meta(kind, imgsz)
+    return payload
+
+
+def _latest_cache_get(key: tuple, ttl: float = 3.0) -> dict | None:
+    now = time.time()
+    with _latest_lock:
+        hit = _latest_cache.get(key)  # type: ignore[arg-type]
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+    return None
+
+
+def _latest_cache_set(key: tuple, payload: dict) -> None:
+    with _latest_lock:
+        _latest_cache[key] = (time.time(), payload)  # type: ignore[index]
+
+
 @router.get("/models")
 def list_models(kind: str | None = None) -> dict:
     items = store.list_models(kind=kind or None)
+    artifacts = store.list_artifacts(kind=kind or None)
+    by_source: dict[str, list[dict]] = {}
+    for art in artifacts:
+        by_source.setdefault(art["source_version"], []).append(art)
     for model in items:
         model["converted"] = _converted_artifacts(model)
+        model["artifacts"] = by_source.get(model["version"], [])
     return {"items": items}
 
 
 @router.get("/models/latest")
-def latest_model(kind: str = "rec") -> dict:
-    now = time.time()
-    with _latest_lock:
-        hit = _latest_cache.get(kind)
-        if hit and now - hit[0] < 3.0:
-            return hit[1]
-    model = store.latest_model(kind=kind)
-    payload = {"model": None} if not model else {"model": model}
-    with _latest_lock:
-        _latest_cache[kind] = (now, payload)
+def latest_model(request: Request, kind: str = "rec", platform: str = "", format: str = "",
+                 backend: str = "", accelerator: str = "",
+                 device_id: str = "", quant: str = "") -> JSONResponse:
+    """按客户端能力下发最新模型。
+
+    - 不带 platform/format：保持旧行为，返回当前 active 的 .pt/.pth 源权重；
+    - 带参数：pt/pth/torch 返回源权重；其他格式按 (kind, platform, format) 查
+      model_artifacts（精确 > 同代兼容 > 通用，int8 > fp16 > 空）；
+    - 找不到匹配产物时返回 {"model": null}，并记录一条「缺失模型请求」供管理员补充。
+    """
+    plat_req = str(platform or "").strip().lower()
+    fmt_req = str(format or "").strip().lower()
+    backend_req = str(backend or "").strip().lower()
+    accel_req = str(accelerator or "").strip().lower()
+    quant_req = str(quant or "").strip().lower()
+    client_ip = _client_ip(request) if request is not None else ""
+    legacy = not plat_req and not fmt_req
+    cache_key = (kind, plat_req, fmt_req, backend_req, accel_req, quant_req)
+
+    cached = _latest_cache_get(cache_key)
+    if cached is not None:
+        if cached.get("model") is not None:
+            return JSONResponse(cached)
+        # 缺失结果不直接复用：需要重新记录一次请求（DB 内按设备去重）
+        if legacy:
+            return JSONResponse(cached)
+
+    model_payload: dict | None = None
+    reason = ""
+    if legacy:
+        model = store.latest_model(kind=kind)
+        model_payload = model
+        if not model:
+            reason = "云端没有该类型的激活源模型"
+    else:
+        active = store.latest_model(kind=kind)
+        if not active:
+            reason = "云端没有该类型的激活源模型"
+        elif fmt_req in ("",) + store.PT_FORMATS:
+            norm_plat = store._norm_platform(plat_req)
+            if norm_plat in ("", "x86_64", "amd64", "arm64", "aarch64"):
+                model_payload = _source_weight_payload(
+                    active, kind, "" if fmt_req == "torch" else fmt_req, plat_req, backend_req
+                )
+            else:
+                reason = f"平台 {plat_req} 不支持源权重格式 {fmt_req or 'pt'}，缺少 {fmt_req or 'pt'} 产物的平台适配"
+        else:
+            art = store.find_artifact(
+                active["version"], kind, fmt_req,
+                platform=plat_req, quant=quant_req or None,
+            )
+            if art:
+                meta = _load_artifact_meta(art)
+                if meta is None and kind in store.CLASS_KINDS:
+                    try:
+                        imgsz = int(art.get("imgsz") or (active.get("metrics") or {}).get("imgsz") or 640)
+                    except (TypeError, ValueError):
+                        imgsz = 640
+                    meta = _source_model_meta(kind, imgsz)
+                payload = store.artifact_to_model_payload(art, meta)
+                payload["backend"] = backend_req
+                model_payload = payload
+            elif quant_req:
+                reason = f"缺少 {plat_req or 'generic'} 平台的 {fmt_req} 产物（量化 {quant_req}，源版本 {active['version']}）"
+            else:
+                reason = f"缺少 {plat_req or 'generic'} 平台的 {fmt_req} 产物（源版本 {active['version']}）"
+
+    payload = {"model": model_payload}
+    _latest_cache_set(cache_key, payload)
+    if model_payload is None:
+        reason = reason or "没有匹配的模型产物"
+        try:
+            store.record_model_request(
+                kind=kind,
+                platform=plat_req,
+                format=fmt_req,
+                backend=backend_req,
+                accelerator=accel_req,
+                device_id=device_id,
+                client_ip=client_ip,
+                reason=reason,
+            )
+        except Exception as exc:
+            log.warning("记录缺失模型请求失败: %s", exc)
     return JSONResponse(payload)
 
 
 @router.get("/models/mismatch")
 def models_mismatch() -> dict:
     return {"items": store.device_model_mismatch()}
+
+
+@router.get("/models/requests")
+def list_model_requests(include_resolved: bool = False, limit: int = 200) -> dict:
+    """客户端缺失模型请求列表（latest 未命中时自动记录）。"""
+    items = store.list_model_requests(
+        include_resolved=include_resolved, limit=max(1, min(int(limit), 500))
+    )
+    return {"items": items, "count": len(items)}
+
+
+@router.post("/models/requests/{rid}/resolve")
+def resolve_model_request(rid: int, request: Request) -> dict:
+    _check_token(request)
+    return {"ok": bool(store.resolve_model_requests("", "", request_id=rid))}
+
+
+@router.delete("/models/requests/{rid}")
+def remove_model_request(rid: int, request: Request) -> dict:
+    _check_token(request)
+    if not store.delete_model_request(rid):
+        raise HTTPException(status_code=404, detail="request not found")
+    return {"ok": True}
+
+
+def _artifact_file_response(artifact: dict, meta: bool = False):
+    if meta:
+        raw = str(artifact.get("meta_path") or "").strip()
+        if not raw:
+            raise HTTPException(status_code=404, detail="meta not found")
+        path = Path(raw)
+        if not path.is_absolute():
+            path = BASE_DIR / path
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="meta file missing")
+        return JSONResponse(_load_artifact_meta(artifact) or {})
+    path = Path(str(artifact.get("path") or ""))
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="artifact file missing")
+    return FileResponse(str(path), filename=path.name, media_type="application/octet-stream")
+
+
+@router.get("/models/artifact/download")
+def download_artifact_by_query(request: Request, source_version: str = "", kind: str = "",
+                               platform: str = "", format: str = "", quant: str = ""):
+    """按 source_version + platform + format + quant 查找并下载产物（source_version 为空时取该类型 active 源版本）。"""
+    if not kind:
+        raise HTTPException(status_code=400, detail="缺少 kind")
+    if not source_version:
+        active = store.latest_model(kind=kind)
+        if not active:
+            raise HTTPException(status_code=404, detail="no active model")
+        source_version = active["version"]
+    art = store.find_artifact(source_version, kind, format, platform=platform, quant=quant or None)
+    if not art:
+        raise HTTPException(status_code=404, detail="artifact not found")
+    return _artifact_file_response(art, meta=False)
+
+
+@router.get("/models/artifact/{aid}/download")
+def download_artifact(aid: int):
+    art = store.get_artifact(aid)
+    if not art:
+        raise HTTPException(status_code=404, detail="artifact not found")
+    return _artifact_file_response(art, meta=False)
+
+
+@router.get("/models/artifact/{aid}/meta")
+def artifact_meta(aid: int):
+    art = store.get_artifact(aid)
+    if not art:
+        raise HTTPException(status_code=404, detail="artifact not found")
+    return _artifact_file_response(art, meta=True)
 
 
 @router.post("/models/{version}/activate")
@@ -734,9 +988,37 @@ def download_model(version: str) -> FileResponse:
     return FileResponse(str(path), filename=path.name, media_type="application/octet-stream")
 
 
+def _convert_start_one(converter, ConvertStartRequest, model: dict, src: Path, body: dict,
+                       fmt: str, platform: str = "") -> dict:
+    kind = str(model.get("kind") or "")
+    try:
+        imgsz = int(body.get("imgsz") or (model.get("metrics") or {}).get("imgsz") or 640)
+    except (TypeError, ValueError):
+        imgsz = 640
+    if fmt == "rknn":
+        default_name = f"{src.stem}_{platform}" if platform else src.stem
+    else:
+        default_name = src.stem
+    name = str(body.get("name") or "").strip() or default_name
+    req = ConvertStartRequest(
+        path=str(src),
+        fmt=fmt,
+        imgsz=imgsz,
+        device=str(body.get("device") or "cpu"),
+        rknn_platform=platform or str(body.get("rknn_platform") or "rk3588").lower(),
+        quant=str(body.get("quant") or "int8").lower(),
+        calibrate=str(body.get("calibrate") or ""),
+        kind=kind,
+        source_version=str(model.get("version") or ""),
+        name=name,
+        output_dir=str(store.MODELS_DIR),
+    )
+    return converter.start(req)
+
+
 @router.post("/models/{version}/convert")
 async def convert_model(version: str, request: Request) -> dict:
-    """把云端训练产出的权重转换为其他推理格式（复用平台的模型转换子进程）。"""
+    """把云端训练产出的权重转换为其他推理格式并登记为模型产物（复用平台的模型转换子进程）。"""
     _check_token(request)
     model = store.get_model(version)
     if not model:
@@ -744,26 +1026,60 @@ async def convert_model(version: str, request: Request) -> dict:
     src = Path(str(model.get("path") or ""))
     if not src.exists() or not src.is_file():
         raise HTTPException(status_code=404, detail="模型文件不存在")
-    if src.suffix.lower() != ".pt":
-        raise HTTPException(status_code=400, detail="仅 .pt 权重支持格式转换（车牌识别 rec 为自定义网络，不支持导出）")
+    suffix = src.suffix.lower()
+    if suffix not in (".pt", ".pth", ".onnx"):
+        raise HTTPException(status_code=400, detail=f"不支持的源文件格式：{suffix or '未知'}（仅 .pt / .pth / .onnx）")
     body = {}
     try:
         body = await request.json()
     except Exception:
         body = {}
+    if not isinstance(body, dict):
+        body = {}
     from .main import converter
     from .schemas import ConvertStartRequest
 
-    name = str(body.get("name") or "").strip() or src.stem
-    req = ConvertStartRequest(
-        path=str(src),
-        fmt=str(body.get("fmt") or "onnx").lower(),
-        imgsz=int(body.get("imgsz") or 640),
-        device=str(body.get("device") or "cpu"),
-        name=name,
-        output_dir=str(store.MODELS_DIR),
-    )
+    kind = str(model.get("kind") or "").lower()
+    fmt = str(body.get("fmt") or "onnx").lower()
+    if suffix == ".pth" and fmt not in ("onnx", "rknn"):
+        raise HTTPException(status_code=400, detail="车牌识别 rec 模型仅支持转换为 onnx / rknn 格式")
+
+    platforms: list[str] = []
+    if fmt == "rknn":
+        raw_plats = body.get("platforms")
+        if isinstance(raw_plats, list) and raw_plats:
+            platforms = [str(p).strip().lower() for p in raw_plats if str(p).strip()]
+        else:
+            platforms = [str(body.get("rknn_platform") or "rk3588").strip().lower()]
+        bad = [p for p in platforms if p not in store.RKNN_PLATFORMS]
+        if bad:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的 RKNN 目标平台：{', '.join(bad)}（允许：{', '.join(store.RKNN_PLATFORMS)}）",
+            )
+        # 去重保持顺序
+        seen: set[str] = set()
+        platforms = [p for p in platforms if not (p in seen or seen.add(p))]
+    else:
+        platforms = [""]
+
+    # 非 RKNN 格式（如 engine/onnx）对 rec 无意义
+    if kind == "rec" and fmt not in ("onnx", "rknn"):
+        raise HTTPException(status_code=400, detail="车牌识别 rec 模型仅支持转换为 onnx / rknn 格式")
+
+    jobs: list[dict] = []
     try:
-        return converter.start(req)
+        for plat in platforms:
+            b = dict(body)
+            if len(platforms) > 1:
+                # 多平台批量转换：输出文件名拼接平台后缀，避免互相覆盖
+                base_name = str(body.get("name") or "").strip() or src.stem
+                b["name"] = f"{base_name}_{plat}"
+            jobs.append(_convert_start_one(converter, ConvertStartRequest, model, src, b, fmt, plat))
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+    with _latest_lock:
+        _latest_cache.clear()
+    if len(jobs) == 1:
+        return jobs[0]
+    return {"ok": True, "jobs": jobs, "job_id": jobs[0]["job_id"], "state": "queued"}

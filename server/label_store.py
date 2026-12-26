@@ -46,6 +46,25 @@ DEFAULT_PDET_CLASSES = [
 # 有类别表的模型类型；rec 是字符分类，不走类别表
 CLASS_KINDS = ("det", "pdet")
 
+# 模型产物层：按平台/格式/量化区分，挂在 models.version（训练源版本）下
+ARTIFACT_FORMATS = ("pt", "pth", "onnx", "rknn")
+# 同代兼容的平台（双向）；精确匹配优先，其次同代，最后 generic/any
+PLATFORM_COMPAT = {
+    "rk3568": ("rk3566",),
+    "rk3566": ("rk3568",),
+    "rk3588": ("rk3588s",),
+    "rk3588s": ("rk3588",),
+}
+GENERIC_PLATFORMS = ("", "generic", "any")
+PT_FORMATS = ("pt", "pth", "torch")
+# 同优先级量化偏好顺序：int8 > fp16 > 空
+QUANT_ORDER = {"int8": 0, "fp16": 1, "": 2}
+# RKNN 允许的目标平台（与 rknn-toolkit2 保持一致）
+RKNN_PLATFORMS = (
+    "rk3562", "rk3566", "rk3568", "rk3576", "rk3588", "rk3588s",
+    "rk3399pro", "rk1808", "rv1103", "rv1106", "rv1103b", "rv1106b",
+)
+
 # 车牌规则所属国家。不同国家的字符集/格式规则不同，样本与训练任务按国家隔离，
 # 避免 A 国样本混进 B 国训练；新增国家时在这里登记，并补充对应的字符规则
 COUNTRIES = [("CN", "中国")]
@@ -135,6 +154,59 @@ def init_db() -> None:
                 updated_at REAL NOT NULL,
                 PRIMARY KEY (device_id, kind)
             );
+            CREATE TABLE IF NOT EXISTS model_artifacts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_version TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                format TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                quant TEXT DEFAULT '',
+                path TEXT NOT NULL,
+                meta_path TEXT DEFAULT '',
+                sha256 TEXT NOT NULL,
+                size INTEGER DEFAULT 0,
+                created_at REAL,
+                UNIQUE(source_version, format, platform, quant)
+            );
+            CREATE TABLE IF NOT EXISTS devices (
+                device_id TEXT PRIMARY KEY,
+                platform TEXT DEFAULT '',
+                backend TEXT DEFAULT '',
+                accelerator TEXT DEFAULT '',
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS model_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id TEXT DEFAULT '',
+                kind TEXT DEFAULT '',
+                platform TEXT DEFAULT '',
+                format TEXT DEFAULT '',
+                backend TEXT DEFAULT '',
+                accelerator TEXT DEFAULT '',
+                client_ip TEXT DEFAULT '',
+                reason TEXT DEFAULT '',
+                count INTEGER DEFAULT 1,
+                created_at REAL NOT NULL,
+                last_seen REAL NOT NULL,
+                resolved INTEGER DEFAULT 0,
+                UNIQUE(device_id, kind, platform, format)
+            );
+            """
+        )
+        # 旧库迁移：设备模型补充平台/后端/加速器/格式，区分 RKNN 与桌面 GPU 等不同形态
+        dm_cols = {row["name"] for row in conn.execute("PRAGMA table_info(device_models)")}
+        for col, ddl in (
+            ("platform", "TEXT DEFAULT ''"),
+            ("backend", "TEXT DEFAULT ''"),
+            ("accelerator", "TEXT DEFAULT ''"),
+            ("format", "TEXT DEFAULT ''"),
+        ):
+            if col not in dm_cols:
+                conn.execute(f"ALTER TABLE device_models ADD COLUMN {col} {ddl}")
+        conn.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS idx_artifacts_source ON model_artifacts(source_version, kind, format);
+            CREATE INDEX IF NOT EXISTS idx_artifacts_kind ON model_artifacts(kind, format, platform);
             """
         )
         # 旧库迁移：补充设备标识与来源 IP 列
@@ -349,35 +421,78 @@ def list_devices(limit: int = 500, kind: str | None = None,
 def _row_device_model(row: sqlite3.Row | None) -> dict | None:
     if row is None:
         return None
+    keys = row.keys()
     return {
         "device_id": row["device_id"],
         "kind": row["kind"],
         "model_name": row["model_name"] or "",
         "sha256": row["sha256"] or "",
         "version": row["version"] or "",
+        "platform": (row["platform"] if "platform" in keys else "") or "",
+        "backend": (row["backend"] if "backend" in keys else "") or "",
+        "accelerator": (row["accelerator"] if "accelerator" in keys else "") or "",
+        "format": (row["format"] if "format" in keys else "") or "",
         "updated_at": row["updated_at"],
     }
 
 
 def upsert_device_model(device_id: str, kind: str, model_name: str = "", sha256: str = "",
-                        version: str = "", updated_at: float | None = None) -> dict:
+                        version: str = "", platform: str = "", backend: str = "",
+                        accelerator: str = "", format: str = "",
+                        updated_at: float | None = None) -> dict:
     """记录设备当前加载的模型指纹；同一 device_id+kind 覆盖更新。"""
     ts = time.time() if updated_at is None else float(updated_at)
     with _conn() as conn:
         conn.execute(
-            """INSERT INTO device_models (device_id, kind, model_name, sha256, version, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)
+            """INSERT INTO device_models
+                   (device_id, kind, model_name, sha256, version, platform, backend, accelerator, format, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(device_id, kind) DO UPDATE SET
                    model_name = excluded.model_name,
                    sha256 = excluded.sha256,
                    version = excluded.version,
+                   platform = excluded.platform,
+                   backend = excluded.backend,
+                   accelerator = excluded.accelerator,
+                   format = excluded.format,
                    updated_at = excluded.updated_at""",
-            (device_id, kind, model_name, sha256, version, ts),
+            (device_id, kind, model_name, sha256, version, platform, backend, accelerator, format, ts),
         )
         row = conn.execute(
             "SELECT * FROM device_models WHERE device_id = ? AND kind = ?", (device_id, kind)
         ).fetchone()
     return _row_device_model(row)  # type: ignore[return-value]
+
+
+def upsert_device(device_id: str, platform: str = "", backend: str = "",
+                  accelerator: str = "", updated_at: float | None = None) -> dict:
+    """记录设备自身的平台/后端/加速器信息（设备级，与模型无关）。"""
+    ts = time.time() if updated_at is None else float(updated_at)
+    with _conn() as conn:
+        conn.execute(
+            """INSERT INTO devices (device_id, platform, backend, accelerator, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(device_id) DO UPDATE SET
+                   platform = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE devices.platform END,
+                   backend = CASE WHEN excluded.backend != '' THEN excluded.backend ELSE devices.backend END,
+                   accelerator = CASE WHEN excluded.accelerator != '' THEN excluded.accelerator ELSE devices.accelerator END,
+                   updated_at = excluded.updated_at""",
+            (device_id, platform, backend, accelerator, ts),
+        )
+        row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+    return dict(row)  # type: ignore[arg-type]
+
+
+def get_device(device_id: str) -> dict | None:
+    with _conn() as conn:
+        row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_devices_info() -> dict[str, dict]:
+    with _conn() as conn:
+        rows = conn.execute("SELECT * FROM devices").fetchall()
+    return {r["device_id"]: dict(r) for r in rows}
 
 
 def list_device_models(device_id: str | None = None) -> list[dict]:
@@ -390,20 +505,36 @@ def list_device_models(device_id: str | None = None) -> list[dict]:
     sql += " ORDER BY device_id, kind"
     with _conn() as conn:
         rows = conn.execute(sql, args).fetchall()
-    return [_row_device_model(r) for r in rows]  # type: ignore[misc]
+        devs = list_devices_info()
+    out = []
+    for r in rows:
+        item = _row_device_model(r)
+        info = devs.get(item["device_id"]) or {}
+        item["device_platform"] = info.get("platform") or ""
+        item["device_backend"] = info.get("backend") or ""
+        item["device_accelerator"] = info.get("accelerator") or ""
+        out.append(item)
+    return out
 
 
 def _attach_device_models(conn: sqlite3.Connection, devices: list[dict]) -> list[dict]:
-    """给设备列表附加各自上报的模型指纹：{kind: {model_name, sha256, version, updated_at}}。"""
+    """给设备列表附加各自上报的模型指纹与设备平台信息。"""
     rows = conn.execute("SELECT * FROM device_models ORDER BY device_id, kind").fetchall()
     mapping: dict[str, dict[str, dict]] = {}
     for row in rows:
         item = _row_device_model(row)
         mapping.setdefault(item["device_id"], {})[item["kind"]] = {
-            k: item[k] for k in ("model_name", "sha256", "version", "updated_at")
+            k: item[k] for k in ("model_name", "sha256", "version", "platform", "backend",
+                                 "accelerator", "format", "updated_at")
         }
+    dev_rows = conn.execute("SELECT * FROM devices").fetchall()
+    dev_info = {r["device_id"]: dict(r) for r in dev_rows}
     for dev in devices:
         dev["models"] = mapping.get(dev["device_id"], {})
+        info = dev_info.get(dev["device_id"]) or {}
+        dev["platform"] = info.get("platform") or ""
+        dev["backend"] = info.get("backend") or ""
+        dev["accelerator"] = info.get("accelerator") or ""
     return devices
 
 
@@ -631,20 +762,332 @@ def activate_model(version: str) -> dict | None:
     return get_model(version)
 
 
-def device_model_mismatch() -> list[dict]:
-    """列出设备上报的模型 sha256 与云端同类型激活模型不一致的项。
+# ---------- 模型产物 ----------
 
-    云端该类型没有激活模型，或任一 sha256 为空时跳过该项。
+def _norm_platform(platform: str | None) -> str:
+    """平台名规范化：小写；空/any/generic 统一为空串表示通用。"""
+    p = (platform or "").strip().lower()
+    return "" if p in GENERIC_PLATFORMS else p
+
+
+def _row_artifact(row: sqlite3.Row | None) -> dict | None:
+    if row is None:
+        return None
+    item = dict(row)
+    item["quant"] = item.get("quant") or ""
+    item["platform"] = item.get("platform") or ""
+    item["meta_path"] = item.get("meta_path") or ""
+    item["size"] = int(item.get("size") or 0)
+    item["download_url"] = f"/api/label/models/artifact/{item['id']}/download"
+    item["meta_url"] = f"/api/label/models/artifact/{item['id']}/meta"
+    return item
+
+
+def register_artifact(source_version: str, kind: str, format: str, platform: str,
+                      quant: str, path: str, meta_path: str = "",
+                      sha256: str = "", size: int = 0,
+                      created_at: float | None = None) -> dict:
+    """登记（或更新）一个模型产物；唯一键 (source_version, format, platform, quant)。"""
+    fmt = (format or "").strip().lower()
+    plat = (platform or "generic").strip().lower()
+    if plat in ("", "any"):
+        plat = "generic"
+    q = (quant or "").strip().lower()
+    p = Path(path)
+    if not sha256 and p.is_file():
+        sha256 = _model_sha256(p)
+    if not size and p.is_file():
+        size = p.stat().st_size
+    ts = time.time() if created_at is None else float(created_at)
+    with _conn() as conn:
+        conn.execute(
+            """INSERT INTO model_artifacts
+                   (source_version, kind, format, platform, quant, path, meta_path, sha256, size, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(source_version, format, platform, quant) DO UPDATE SET
+                   kind = excluded.kind,
+                   path = excluded.path,
+                   meta_path = excluded.meta_path,
+                   sha256 = excluded.sha256,
+                   size = excluded.size,
+                   created_at = excluded.created_at""",
+            (source_version, kind, fmt, plat, q, str(path), meta_path or "",
+             sha256, int(size or 0), ts),
+        )
+        row = conn.execute(
+            """SELECT * FROM model_artifacts
+               WHERE source_version = ? AND format = ? AND platform = ? AND quant = ?""",
+            (source_version, fmt, plat, q),
+        ).fetchone()
+    # 该产物发布后，自动把匹配的缺失请求标记为已解决
+    try:
+        resolve_model_requests(kind=kind, format=fmt, platform=plat, quant=q)
+    except Exception:
+        pass
+    return _row_artifact(row)  # type: ignore[return-value]
+
+
+def get_artifact(artifact_id: int) -> dict | None:
+    with _conn() as conn:
+        row = conn.execute("SELECT * FROM model_artifacts WHERE id = ?", (artifact_id,)).fetchone()
+    return _row_artifact(row)
+
+
+def list_artifacts(kind: str | None = None, source_version: str | None = None,
+                   format: str | None = None) -> list[dict]:
+    sql = "SELECT * FROM model_artifacts"
+    args: list = []
+    conds: list[str] = []
+    if kind:
+        conds.append("kind = ?")
+        args.append(kind)
+    if source_version:
+        conds.append("source_version = ?")
+        args.append(source_version)
+    if format:
+        conds.append("format = ?")
+        args.append(format.strip().lower())
+    if conds:
+        sql += " WHERE " + " AND ".join(conds)
+    sql += " ORDER BY id DESC"
+    with _conn() as conn:
+        rows = conn.execute(sql, args).fetchall()
+    return [_row_artifact(r) for r in rows]  # type: ignore[misc]
+
+
+def find_artifact(source_version: str, kind: str, format: str, platform: str = "",
+                  quant: str | None = None) -> dict | None:
+    """按平台优先级（精确 > 同代兼容 > 通用）与量化偏好（int8 > fp16 > 空）选择产物。"""
+    fmt = (format or "").strip().lower()
+    plat = _norm_platform(platform)
+    if not source_version or not kind or not fmt:
+        return None
+    with _conn() as conn:
+        rows = conn.execute(
+            """SELECT * FROM model_artifacts
+               WHERE source_version = ? AND kind = ? AND format = ?""",
+            (source_version, kind, fmt),
+        ).fetchall()
+    items = [_row_artifact(r) for r in rows]
+    if quant is not None and str(quant).strip():
+        q_want = str(quant).strip().lower()
+        items = [a for a in items if (a.get("quant") or "") == q_want]
+    if not items:
+        return None
+    compat = set(PLATFORM_COMPAT.get(plat, ())) if plat else set()
+
+    def _rank(a: dict) -> tuple:
+        ap = _norm_platform(a.get("platform"))
+        if plat and ap == plat:
+            tier = 0
+        elif plat and ap in compat:
+            tier = 1
+        elif not ap:
+            tier = 2 if plat else 0
+        else:
+            tier = 9
+        q = (a.get("quant") or "").strip().lower()
+        return (tier, QUANT_ORDER.get(q, 3), -int(a.get("id") or 0))
+
+    best = sorted(items, key=_rank)[0]
+    if _rank(best)[0] >= 9:
+        return None
+    return best
+
+
+def latest_artifact(kind: str, format: str, platform: str = "",
+                    quant: str | None = None) -> dict | None:
+    """按当前活跃源版本查找匹配产物；没有活跃源版本时返回 None。"""
+    model = latest_model(kind)
+    if not model:
+        return None
+    return find_artifact(model["version"], kind, format, platform=platform, quant=quant)
+
+
+def artifact_to_model_payload(artifact: dict, meta: dict | None = None) -> dict:
+    """把 artifact 记录整理为下发给客户端的 model 结构。"""
+    src = get_model(artifact.get("source_version") or "")
+    kind = artifact.get("kind") or (src or {}).get("kind") or ""
+    version = artifact.get("source_version") or ""
+    plat = artifact.get("platform") or "generic"
+    quant_tag = artifact.get("quant") or ""
+    ver_name = version
+    if plat and plat != "generic":
+        ver_name = f"{version}-{plat}"
+        if quant_tag:
+            ver_name = f"{ver_name}-{quant_tag}"
+    elif quant_tag:
+        ver_name = f"{version}-{quant_tag}"
+    payload = {
+        "id": artifact.get("id"),
+        "version": ver_name,
+        "source_version": version,
+        "kind": kind,
+        "format": artifact.get("format") or "",
+        "platform": plat,
+        "quant": quant_tag,
+        "sha256": artifact.get("sha256") or "",
+        "size": int(artifact.get("size") or 0),
+        "created_at": artifact.get("created_at"),
+        "download_url": artifact.get("download_url") or "",
+        "meta_url": artifact.get("meta_url") or "",
+    }
+    if meta is not None:
+        payload["meta"] = meta
+    return payload
+
+
+# ---------- 设备缺失模型请求 ----------
+
+def record_model_request(kind: str, platform: str = "", format: str = "",
+                         backend: str = "", accelerator: str = "",
+                         device_id: str = "", client_ip: str = "",
+                         reason: str = "") -> dict:
+    """记录一次客户端拉取模型但服务端无匹配产物的请求（用于提示管理员补充产物）。"""
+    ts = time.time()
+    # 客户端未带 device_id 时用来源 IP 归并，避免所有匿名设备挤在同一条记录里
+    dev = (device_id or client_ip or "").strip()[:64]
+    k = (kind or "").strip().lower()
+    plat = (platform or "").strip().lower()
+    fmt = (format or "").strip().lower()
+    with _conn() as conn:
+        conn.execute(
+            """INSERT INTO model_requests
+                   (device_id, kind, platform, format, backend, accelerator, client_ip, reason, count, created_at, last_seen, resolved)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+               ON CONFLICT(device_id, kind, platform, format) DO UPDATE SET
+                   backend = excluded.backend,
+                   accelerator = excluded.accelerator,
+                   client_ip = excluded.client_ip,
+                   reason = excluded.reason,
+                   count = model_requests.count + 1,
+                   last_seen = excluded.last_seen,
+                   resolved = 0""",
+            (dev, k, plat, fmt, backend or "", accelerator or "", client_ip or "", reason or "", ts, ts),
+        )
+        row = conn.execute(
+            "SELECT * FROM model_requests WHERE device_id = ? AND kind = ? AND platform = ? AND format = ?",
+            (dev, k, plat, fmt),
+        ).fetchone()
+    return dict(row)  # type: ignore[arg-type]
+
+
+def list_model_requests(include_resolved: bool = False, limit: int = 200) -> list[dict]:
+    sql = "SELECT * FROM model_requests"
+    if not include_resolved:
+        sql += " WHERE resolved = 0"
+    sql += " ORDER BY last_seen DESC LIMIT ?"
+    with _conn() as conn:
+        rows = conn.execute(sql, [int(limit)]).fetchall()
+    out = []
+    for r in rows:
+        item = dict(r)
+        item["resolved"] = bool(item.get("resolved"))
+        out.append(item)
+    return out
+
+
+def resolve_model_requests(kind: str, format: str, platform: str = "", quant: str = "",
+                           request_id: int | None = None) -> int:
+    """把已发布产物可满足的缺失请求标记为已解决；指定 request_id 时只处理该条。"""
+    if request_id is not None:
+        with _conn() as conn:
+            cur = conn.execute(
+                "UPDATE model_requests SET resolved = 1 WHERE id = ?", (int(request_id),)
+            )
+            return cur.rowcount
+    kind = (kind or "").strip().lower()
+    fmt = (format or "").strip().lower()
+    plat = (platform or "").strip().lower()
+    if plat in ("", "any"):
+        plat = "generic"
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM model_requests WHERE resolved = 0 AND kind = ? AND format = ?",
+            (kind, fmt),
+        ).fetchall()
+        ids: list[int] = []
+        for r in rows:
+            rp = (r["platform"] or "").strip().lower()
+            if rp in ("", "any"):
+                rp = "generic"
+            ok = False
+            if plat == "generic":
+                ok = True
+            elif rp == "generic":
+                ok = True
+            elif rp == plat or rp in PLATFORM_COMPAT.get(plat, ()) or plat in PLATFORM_COMPAT.get(rp, ()):
+                ok = True
+            if ok:
+                ids.append(int(r["id"]))
+        for rid in ids:
+            conn.execute("UPDATE model_requests SET resolved = 1 WHERE id = ?", (rid,))
+        return len(ids)
+
+
+def delete_model_request(request_id: int) -> bool:
+    with _conn() as conn:
+        cur = conn.execute("DELETE FROM model_requests WHERE id = ?", (int(request_id),))
+    return cur.rowcount > 0
+
+
+# ---------- 设备模型一致性 ----------
+
+def _device_model_format(item: dict) -> str:
+    fmt = (item.get("format") or "").strip().lower()
+    if fmt:
+        return fmt
+    name = (item.get("model_name") or "").lower()
+    for ext, f in ((".rknn", "rknn"), (".onnx", "onnx"), (".engine", "engine"), (".pth", "pth"), (".pt", "pt")):
+        if name.endswith(ext):
+            return f.lstrip(".")
+    return ""
+
+
+def device_model_mismatch() -> list[dict]:
+    """列出设备上报的模型 sha256 与云端「该设备应得产物」不一致的项。
+
+    - 设备带 platform/format 时按 (kind, platform, format) 找匹配产物，避免 RKNN 设备
+      与全局 .pt 源权重比较而误报；
+    - 旧客户端（无 format/platform）仍按同类型激活源权重比较；
+    - 云端没有活跃源版本、或找不到匹配产物、或任一 sha256 为空时跳过该项。
     """
     active: dict[str, dict] = {}
     for kind in ("det", "pdet", "rec"):
         model = latest_model(kind)
         if model and model.get("sha256"):
             active[kind] = model
+    dev_info = list_devices_info()
     out: list[dict] = []
     for item in list_device_models():
-        cloud = active.get(item["kind"])
-        if not cloud or not item["sha256"]:
+        src = active.get(item["kind"])
+        if not src or not item["sha256"]:
+            continue
+        info = dev_info.get(item["device_id"]) or {}
+        fmt = _device_model_format(item)
+        plat = (item.get("platform") or info.get("platform") or "").strip().lower()
+        cloud: dict | None = None
+        if fmt in PT_FORMATS or fmt == "":
+            # 源权重格式：仅当平台为通用/桌面（空、generic、any、x86_64、arm64）时才应对比 .pt
+            if plat in ("", "generic", "any", "x86_64", "amd64", "arm64", "aarch64"):
+                cloud = {
+                    "version": src["version"],
+                    "sha256": src["sha256"],
+                    "format": (Path(src["path"]).suffix.lower().lstrip(".") or "pt"),
+                    "platform": "generic",
+                }
+        else:
+            art = find_artifact(src["version"], item["kind"], fmt, platform=plat)
+            if art and art.get("sha256"):
+                cloud = {
+                    "version": art["source_version"],
+                    "sha256": art["sha256"],
+                    "format": art["format"],
+                    "platform": art["platform"],
+                    "quant": art.get("quant") or "",
+                    "artifact_id": art["id"],
+                }
+        if not cloud:
             continue
         if item["sha256"] == cloud["sha256"]:
             continue
@@ -653,8 +1096,13 @@ def device_model_mismatch() -> list[dict]:
             "kind": item["kind"],
             "device_sha": item["sha256"],
             "device_model": item["model_name"],
+            "device_platform": plat,
+            "device_format": fmt,
             "cloud_sha": cloud["sha256"],
             "cloud_version": cloud["version"],
+            "cloud_format": cloud.get("format") or "",
+            "cloud_platform": cloud.get("platform") or "",
+            "cloud_quant": cloud.get("quant") or "",
         })
     return out
 

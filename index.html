@@ -232,9 +232,13 @@
             </div>
             <div class="table-wrap"><table class="lb-table"><thead><tr><th>版本</th><th>类型</th><th>状态</th><th>指标</th><th>SHA256</th><th>操作</th></tr></thead><tbody id="lb-model-body"></tbody></table></div>
           </section>
+          <section class="card" style="margin-bottom:22px">
+            <div class="list-head"><h2>设备模型</h2><span class="text-small">设备上报的模型指纹与云端应得产物比对（SHA256 前 12 位）</span></div>
+            <div class="table-wrap"><table class="lb-table"><thead><tr><th>设备</th><th>平台</th><th>类型</th><th>格式/后端</th><th>模型</th><th>SHA256</th><th>云端版本</th><th>状态</th></tr></thead><tbody id="lb-device-model-body"></tbody></table></div>
+          </section>
           <section class="card">
-            <div class="list-head"><h2>设备模型</h2><span class="text-small">设备上报的模型指纹与云端激活模型比对（SHA256 前 12 位）</span></div>
-            <div class="table-wrap"><table class="lb-table"><thead><tr><th>设备</th><th>类型</th><th>模型</th><th>SHA256</th><th>云端激活</th><th>状态</th></tr></thead><tbody id="lb-device-model-body"></tbody></table></div>
+            <div class="list-head"><h2>客户端缺失模型请求</h2><span class="text-small" id="lb-request-status">客户端拉取模型但服务端无匹配产物时自动记录，便于及时补充/转换产物</span></div>
+            <div class="table-wrap"><table class="lb-table"><thead><tr><th>最近请求</th><th>设备</th><th>类型</th><th>平台</th><th>格式</th><th>后端/加速器</th><th>次数</th><th>说明</th><th>操作</th></tr></thead><tbody id="lb-request-body"></tbody></table></div>
           </section>
         </div>
       </section>
@@ -319,6 +323,25 @@
         <div style="margin-bottom:10px">
           <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">保存名称</label>
           <input id="convert-name" type="text" style="width:100%;box-sizing:border-box" placeholder="默认使用当前名称">
+        </div>
+        <div id="convert-rknn-fields" style="display:none;margin-bottom:10px;gap:10px">
+          <div style="margin-bottom:10px">
+            <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">RKNN 目标平台</label>
+            <select id="convert-rknn-platform" style="width:100%;box-sizing:border-box">
+              <option value="rk3568">rk3568</option>
+              <option value="rk3566">rk3566</option>
+              <option value="rk3588">rk3588</option>
+              <option value="rk3588s">rk3588s</option>
+              <option value="rk3576">rk3576</option>
+            </select>
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">量化方式</label>
+            <select id="convert-quant" style="width:100%;box-sizing:border-box">
+              <option value="int8">INT8（默认，无校准集自动回退 FP16）</option>
+              <option value="fp16">FP16</option>
+            </select>
+          </div>
         </div>
         <div style="margin-bottom:10px">
           <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">保存位置</label>
@@ -1564,6 +1587,12 @@
       { key: 'rknn', label: 'RKNN', desc: '瑞芯微 NPU（.rknn）' }
     ];
     let convertPath = '', convertTimer = null, convertJobId = '', converting = false, convertEndpoint = '/api/models/convert';
+    function updateConvertFmtFields() {
+      const fmtEl = document.querySelector('input[name="convert-fmt"]:checked');
+      const fmt = fmtEl ? fmtEl.value : '';
+      const wrap = document.getElementById('convert-rknn-fields');
+      if (wrap) wrap.style.display = fmt === 'rknn' ? 'block' : 'none';
+    }
     function openConvertModal(path, name, endpoint) {
       try { path = decodeURIComponent(path); } catch (_) {}
       convertPath = path;
@@ -1585,8 +1614,10 @@
         box.appendChild(label);
         label.querySelector('input').addEventListener('change', () => {
           box.querySelectorAll('.format-chip').forEach(c => c.classList.toggle('on', c === label));
+          updateConvertFmtFields();
         });
       });
+      updateConvertFmtFields();
       document.getElementById('convert-status').textContent = '';
       document.getElementById('convert-submit').disabled = false;
       document.getElementById('convert-submit').style.display = '';
@@ -1611,16 +1642,21 @@
       submitBtn.disabled = true;
       statusEl.textContent = '正在提交转换任务…';
       try {
+        const payload = {
+          path: convertPath,
+          fmt,
+          imgsz: 640,
+          device: 'cpu',
+          name: document.getElementById('convert-name').value.trim()
+        };
+        if (fmt === 'rknn') {
+          payload.rknn_platform = (document.getElementById('convert-rknn-platform') || {}).value || 'rk3588';
+          payload.quant = (document.getElementById('convert-quant') || {}).value || 'int8';
+        }
         const result = await api(convertEndpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            path: convertPath,
-            fmt,
-            imgsz: 640,
-            device: 'cpu',
-            name: document.getElementById('convert-name').value.trim()
-          })
+          body: JSON.stringify(payload)
         });
         if (!result.job_id) { statusEl.textContent = '提交失败：' + (result.detail || '未知错误'); submitBtn.disabled = false; return; }
         convertJobId = result.job_id;
@@ -2495,16 +2531,22 @@
     };
 
     function renderLbModelRow(m) {
-      const isPt = String(m.path || '').toLowerCase().endsWith('.pt');
-      // 操作：设为激活 / 下载 / 转换（仅 .pt 权重；rec 为自定义网络无法导出） / 已转换产物下载
+      const srcPath = String(m.path || '');
+      // 操作：设为激活 / 下载 / 转换（.pt/.pth/.onnx 权重，rec 也支持导出 onnx/rknn）/ 产物下载
+      const isWeight = /\.(pt|pth|onnx)$/i.test(srcPath);
       const actions = [];
       if (!m.active) actions.push(`<button class="btn-link" type="button" onclick="lbActivateModel('${esc(m.version)}')">设为激活</button>`);
       actions.push(`<a class="btn-link" href="${esc(lbAuth(m.download_url))}" target="_blank">下载</a>`);
-      if (isPt) actions.push(`<button class="btn-link" type="button" onclick="lbConvertModel('${esc(m.version)}')">转换格式</button>`);
+      if (isWeight) actions.push(`<button class="btn-link" type="button" onclick="lbConvertModel('${esc(m.version)}')">转换格式</button>`);
+      const artLinks = (m.artifacts || []).map((a) => {
+        const tag = [String(a.format || '').toUpperCase(), a.platform && a.platform !== 'generic' ? a.platform : '', a.quant || ''].filter(Boolean).join(' · ');
+        const mb = a.size ? (a.size / 1024 / 1024).toFixed(1) + 'MB' : '';
+        return `<a class="btn-link" href="${esc(lbAuth(a.download_url))}" target="_blank" title="${esc((a.sha256 || '').slice(0, 12) + ' ' + mb)}">${esc(tag)}</a>`;
+      }).join(' ');
       const converted = (m.converted || []).map((c) => `<button class="btn-link" type="button" onclick="downloadFile('${esc(c.path)}','${esc(c.name)}')" title="下载转换产物">${esc(c.name)}</button>`).join('');
-      const convLine = converted
-        ? `<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;font-size:12px;color:var(--muted)"><span>已转换：</span>${converted}</div>`
-        : '';
+      const convLine = artLinks
+        ? `<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;font-size:12px;color:var(--muted)"><span>产物：</span>${artLinks}</div>`
+        : (converted ? `<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;font-size:12px;color:var(--muted)"><span>已转换：</span>${converted}</div>` : '');
       return `<tr>
         <td>${esc(m.version)}</td>
         <td>${esc(LB_KIND_TEXT[m.kind] || m.kind || 'rec')}</td>
@@ -2543,30 +2585,81 @@
       const body = lbEl('lb-device-model-body');
       if (!body) return;
       try {
-        const [mdata, ddata] = await Promise.all([api(`${LB_API}/models`), api(`${LB_API}/devices/models`)]);
+        const [mdata, ddata, mm] = await Promise.all([
+          api(`${LB_API}/models`), api(`${LB_API}/devices/models`), api(`${LB_API}/models/mismatch`)
+        ]);
         const cloudByKind = {};
         (mdata.items || []).forEach((m) => { if (m.active) cloudByKind[m.kind] = m; });
+        const mismatchMap = {};
+        (mm.items || []).forEach((it) => { mismatchMap[`${it.device_id}|${it.kind}`] = it; });
         const rows = [];
         (ddata.items || []).forEach((d) => {
           const cloud = cloudByKind[d.kind] || null;
+          const mmItem = mismatchMap[`${d.device_id}|${d.kind}`] || null;
           let tag;
           if (!cloud) tag = '<span class="lb-tag">云端未登记</span>';
-          else if (d.sha256 && d.sha256 === cloud.sha256) tag = '<span class="lb-tag labeled">一致</span>';
-          else tag = '<span class="lb-tag pending">不一致</span>';
+          else if (mmItem) tag = `<span class="lb-tag pending" title="${esc('应得：' + mmItem.cloud_version + ' ' + (mmItem.cloud_format || '') + ' ' + (mmItem.cloud_platform || '') + ' ' + (mmItem.cloud_sha || ''))}">不一致</span>`;
+          else if (d.sha256) tag = '<span class="lb-tag labeled">一致</span>';
+          else tag = '<span class="lb-tag">未上报</span>';
+          const plat = d.platform || d.device_platform || '-';
+          const fmtBackend = [d.format, d.backend].filter(Boolean).join(' / ') || '-';
+          const cloudText = mmItem
+            ? `${mmItem.cloud_version}（${mmItem.cloud_format || ''} ${mmItem.cloud_platform || ''} ${(mmItem.cloud_sha || '').slice(0, 12)}）`
+            : (cloud ? `${cloud.version}（${(cloud.sha256 || '').slice(0, 12)}）` : '-');
           rows.push(`<tr>
             <td>${esc(d.device_id)}</td>
+            <td style="font-size:12px">${esc(plat)}</td>
             <td>${esc(LB_KIND_TEXT[d.kind] || d.kind)}</td>
+            <td style="font-size:12px">${esc(fmtBackend)}</td>
             <td style="font-size:12px">${esc(d.model_name || '-')}</td>
             <td style="font-size:12px" title="${esc(d.sha256 || '')}">${esc((d.sha256 || '').slice(0, 12) || '-')}</td>
-            <td style="font-size:12px">${cloud ? `${esc(cloud.version)}（${esc((cloud.sha256 || '').slice(0, 12))}）` : '-'}</td>
+            <td style="font-size:12px">${esc(cloudText)}</td>
             <td>${tag}</td>
           </tr>`);
         });
-        body.innerHTML = rows.length ? rows.join('') : `<tr><td colspan="6" style="color:var(--muted)">暂无设备模型上报</td></tr>`;
+        body.innerHTML = rows.length ? rows.join('') : `<tr><td colspan="8" style="color:var(--muted)">暂无设备模型上报</td></tr>`;
+      } catch (err) {
+        console.error(err);
+      }
+      loadLbModelRequests();
+    }
+
+    async function loadLbModelRequests() {
+      const body = lbEl('lb-request-body');
+      if (!body) return;
+      try {
+        const data = await api(`${LB_API}/models/requests`);
+        const items = data.items || [];
+        const statusEl = lbEl('lb-request-status');
+        if (statusEl) {
+          statusEl.textContent = items.length
+            ? `有 ${items.length} 条待处理缺失请求（客户端拉取模型但服务端无匹配产物）`
+            : '客户端拉取模型但服务端无匹配产物时自动记录，便于及时补充/转换产物';
+        }
+        body.innerHTML = items.length ? items.map((r) => `<tr>
+          <td style="font-size:12px">${lbFmtTime(r.last_seen)}</td>
+          <td>${esc(r.device_id || r.client_ip || '-')}</td>
+          <td>${esc(LB_KIND_TEXT[r.kind] || r.kind || '-')}</td>
+          <td style="font-size:12px">${esc(r.platform || 'generic')}</td>
+          <td style="font-size:12px">${esc(r.format || 'pt')}</td>
+          <td style="font-size:12px">${esc([r.backend, r.accelerator].filter(Boolean).join(' / ') || '-')}</td>
+          <td>${r.count}</td>
+          <td style="font-size:12px">${esc(r.reason || '-')}</td>
+          <td><button class="btn-link" type="button" onclick="lbDeleteRequest(${r.id})">忽略</button></td>
+        </tr>`).join('') : `<tr><td colspan="9" style="color:var(--muted)">暂无缺失模型请求</td></tr>`;
       } catch (err) {
         console.error(err);
       }
     }
+
+    window.lbDeleteRequest = async function (id) {
+      try {
+        await api(`${LB_API}/models/requests/${id}`, { method: 'DELETE' });
+        loadLbModelRequests();
+      } catch (err) {
+        showToast('操作失败：' + lbErr(err));
+      }
+    };
 
     window.lbActivateModel = async function (version) {
       try {

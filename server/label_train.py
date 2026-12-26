@@ -360,6 +360,14 @@ def main() -> int:
                  "模型已注册但不自动激活，请在页面上人工确认")
         model = store.register_model(version, "rec", str(out_path), metrics, sha, active=active)
         _log(jid, lines, f"模型版本已注册：{version} active={active}")
+        try:
+            from . import label_release
+
+            rel_jobs = label_release.auto_release(version, "rec", out_path, imgsz=rules.INPUT_H)
+            if rel_jobs:
+                _log(jid, lines, f"已自动提交产物转换任务：{', '.join(j['job_id'] for j in rel_jobs)}")
+        except Exception as exc:
+            _log(jid, lines, f"自动提交产物转换失败：{exc}")
         store.update_job(jid, status="done", finished_at=time.time(),
                          model_id=model["id"], log="\n".join(lines))
         return 0

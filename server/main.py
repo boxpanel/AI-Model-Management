@@ -384,6 +384,8 @@ def _is_device_path(path: str, method: str) -> bool:
             return True
         if path.startswith("/api/label/models/") and path.endswith("/download"):
             return True
+        if path.startswith("/api/label/models/artifact/") and path.endswith("/meta"):
+            return True
     return False
 
 

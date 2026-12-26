@@ -1,16 +1,20 @@
-"""模型转换子进程：独立于 Web 服务运行，将 YOLO 权重导出为其他推理格式。
+"""模型转换子进程：独立于 Web 服务运行，将权重导出为其他推理格式。
 
 设计目的：
 - 转换在独立进程中执行，不阻塞 Web 服务；
 - 状态实时原子写入 state 文件，服务端查询该文件即可获取进度；
 - 产物默认导出到源文件同目录，自动进入模型仓库列表；
+- 支持 YOLO（det/pdet）与车牌识别 CRNN（rec）模型，支持 ONNX 直入与 RKNN INT8 量化；
+- 写出 *.meta.json 并在配置了 source_version 时登记 model_artifacts；
 - 支持 SIGTERM/SIGINT 优雅停止。
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import shutil
 import signal
 import sys
 import threading
@@ -30,9 +34,35 @@ FORMAT_INFO = {
     "rknn": {"ext": ".rknn", "dir": False},
 }
 
+# RKNN 允许的目标平台
+RKNN_PLATFORMS = (
+    "rk3562", "rk3566", "rk3568", "rk3576", "rk3588", "rk3588s",
+    "rk3399pro", "rk1808", "rv1103", "rv1106", "rv1103b", "rv1106b",
+)
+
+# 不同模型的 RKNN 预处理参数（0-255 尺度）
+RKNN_PREPROCESS = {
+    "det": {"mean": [0, 0, 0], "std": [255, 255, 255]},
+    "pdet": {"mean": [0, 0, 0], "std": [255, 255, 255]},
+    # rec: (x/255 - 0.588) / 0.193 => mean=149.94, std=49.215
+    "rec": {"mean": [149.94, 149.94, 149.94], "std": [49.215, 49.215, 49.215]},
+}
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _infer_kind(config: dict, src_path: Path) -> str:
+    kind = str(config.get("kind") or "").strip().lower()
+    if kind in ("det", "pdet", "rec"):
+        return kind
+    name = src_path.name.lower()
+    if "plate-detect" in name or "plate_detect" in name or name.startswith("pdet"):
+        return "pdet"
+    if name.startswith("rec") or name.endswith(".pth") or "plate_rec" in name or "_rec" in name:
+        return "rec"
+    return "det"
 
 
 def _onnx_matches_imgsz(onnx_path: Path, imgsz: int) -> bool:
@@ -53,6 +83,164 @@ def _onnx_matches_imgsz(onnx_path: Path, imgsz: int) -> bool:
         return False
     except Exception:
         return False
+
+
+def _onnx_matches_rec(onnx_path: Path) -> bool:
+    """判断已有 ONNX 是否为车牌识别 CRNN（输入 1x3x48x168，两个输出）。"""
+    if not onnx_path.is_file():
+        return False
+    try:
+        import onnx
+
+        model = onnx.load(str(onnx_path))
+        dims: list[int] = []
+        for inp in model.graph.input:
+            dims += [d.dim_value for d in inp.type.tensor_type.shape.dim]
+        has_shape = 48 in dims and 168 in dims
+        return has_shape and len(model.graph.output) >= 2
+    except Exception:
+        return False
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _letterbox(img, imgsz: int):
+    """等比缩放 + 灰边填充到 imgsz x imgsz。"""
+    import cv2
+    import numpy as np
+
+    h, w = img.shape[:2]
+    if h <= 0 or w <= 0:
+        return np.full((imgsz, imgsz, 3), 114, dtype=np.uint8)
+    r = min(imgsz / float(h), imgsz / float(w))
+    nh, nw = max(1, int(round(h * r))), max(1, int(round(w * r)))
+    resized = cv2.resize(img, (nw, nh))
+    canvas = np.full((imgsz, imgsz, 3), 114, dtype=np.uint8)
+    top = (imgsz - nh) // 2
+    left = (imgsz - nw) // 2
+    canvas[top:top + nh, left:left + nw] = resized
+    return canvas
+
+
+def _prepare_calib(kind: str, source_version: str, imgsz: int,
+                   calibrate: str, base_dir: Path, out_name: str,
+                   state: Any) -> str:
+    """准备 INT8 校准集，返回校准图片列表 txt 路径；无可用样本时返回空串。
+
+    - 用户通过 calibrate 指定目录/txt 时直接使用；
+    - 否则从已标注样本抽取最多 200 张（det/pdet 按 imgsz letterbox，rec resize 168x48），
+      存到 label_data/calib/{kind}/{source_version}/。
+    """
+    if calibrate:
+        p = Path(calibrate)
+        if not p.is_absolute():
+            p = (base_dir / p).resolve()
+        if p.is_file() and p.suffix.lower() == ".txt":
+            return str(p)
+        if p.is_dir():
+            exts = (".jpg", ".jpeg", ".png", ".bmp")
+            imgs = sorted(q for q in p.rglob("*") if q.suffix.lower() in exts)
+            if not imgs:
+                return ""
+            txt = p / "calib.txt"
+            txt.write_text("\n".join(str(q) for q in imgs), encoding="utf-8")
+            return str(txt)
+        state.update(state="running", message=f"校准集路径不存在：{calibrate}，将回退 FP16")
+        return ""
+    try:
+        from . import label_store as store
+        from . import label_rules as rules
+
+        samples = store.labeled_samples(kind=kind)
+    except Exception as exc:
+        state.update(state="running", message=f"读取标注样本失败（{exc}），将回退 FP16")
+        return ""
+    if not samples:
+        return ""
+    try:
+        import cv2
+    except Exception:
+        return ""
+    tag = source_version or out_name
+    calib_dir = store.DATA_DIR / "calib" / kind / tag
+    if calib_dir.exists():
+        shutil.rmtree(calib_dir, ignore_errors=True)
+    calib_dir.mkdir(parents=True, exist_ok=True)
+    # 均匀抽样，最多 200 张
+    if len(samples) > 200:
+        step = len(samples) / 200.0
+        samples = [samples[int(i * step)] for i in range(200)]
+    written: list[str] = []
+    for idx, item in enumerate(samples):
+        img_path = Path(str(item.get("image_path") or ""))
+        if not img_path.exists():
+            continue
+        img = cv2.imread(str(img_path))
+        if img is None:
+            continue
+        if kind == "rec":
+            out_img = cv2.resize(img, (rules.INPUT_W, rules.INPUT_H))
+        else:
+            out_img = _letterbox(img, imgsz)
+        dst = calib_dir / f"{idx:04d}.jpg"
+        if not cv2.imwrite(str(dst), out_img):
+            continue
+        written.append(str(dst))
+    if not written:
+        return ""
+    txt = calib_dir / "calib.txt"
+    txt.write_text("\n".join(written), encoding="utf-8")
+    state.update(state="running", message=f"已生成校准集：{len(written)} 张（{calib_dir.name}）")
+    return str(txt)
+
+
+def _build_meta(kind: str, imgsz: int) -> dict:
+    """生成与产物配套的 meta（det/pdet 类别必须与训练类别一致）。"""
+    if kind == "rec":
+        try:
+            from . import label_rules as rules
+
+            return {
+                "input": [1, 3, rules.INPUT_H, rules.INPUT_W],
+                "mean": rules.MEAN,
+                "std": rules.STD,
+                "chars": len(rules.PLATE_CHARS),
+                "colors": len(rules.COLORS),
+            }
+        except Exception:
+            return {"input": [1, 3, 48, 168], "mean": 0.588, "std": 0.193, "chars": 78, "colors": 5}
+    names: list[str] = []
+    try:
+        from . import label_store as store
+
+        names = [c["name"] for c in store.list_det_classes(kind)]
+    except Exception:
+        names = []
+    if not names:
+        try:
+            from . import label_rules as rules
+
+            names = list(rules.PLATE_DET_CLASSES if kind == "pdet" else rules.DET_CLASSES)
+        except Exception:
+            names = []
+    return {
+        "imgsz": int(imgsz),
+        "num_classes": len(names),
+        "names": {str(i): n for i, n in enumerate(names)},
+    }
+
+
+def _write_meta(kind: str, imgsz: int, out_path: Path) -> Path:
+    meta = _build_meta(kind, imgsz)
+    meta_path = out_path.with_suffix(".meta.json")
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return meta_path
 
 
 class WorkerState:
@@ -85,8 +273,41 @@ class WorkerState:
             tmp.replace(self.path)
 
 
+def _export_rec_onnx(src_path: Path, onnx_out: Path, state: Any) -> Path:
+    """车牌识别 CRNN（myNet_ocr_color）导出 ONNX：输入 1x3x48x168，输出 chars [1,21,78] + color [1,5]。"""
+    import torch
+
+    from . import label_rules as rules
+    from .label_plate_net import myNet_ocr_color
+
+    state.update(state="running", message="正在导出车牌识别 CRNN 为 ONNX…", progress=12)
+    ckpt = torch.load(str(src_path), map_location="cpu")
+    if isinstance(ckpt, dict):
+        cfg = ckpt.get("cfg")
+        state_dict = ckpt.get("state_dict", ckpt)
+    else:
+        cfg, state_dict = None, ckpt
+    net = myNet_ocr_color(
+        cfg=cfg, num_classes=len(rules.PLATE_CHARS), export=True, color_num=len(rules.COLORS)
+    )
+    net.load_state_dict(state_dict, strict=False)
+    net.eval()
+    dummy = torch.randn(1, 3, rules.INPUT_H, rules.INPUT_W)
+    kwargs: dict[str, Any] = dict(
+        opset_version=12,
+        input_names=["input"],
+        output_names=["chars", "color"],
+        do_constant_folding=True,
+    )
+    try:
+        torch.onnx.export(net, dummy, str(onnx_out), dynamo=False, **kwargs)
+    except TypeError:
+        torch.onnx.export(net, dummy, str(onnx_out), **kwargs)
+    return onnx_out
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="YOLO 模型转换子进程")
+    parser = argparse.ArgumentParser(description="模型转换子进程")
     parser.add_argument("--config", required=True, help="转换配置 JSON 文件路径")
     parser.add_argument("--state", required=True, help="状态文件输出路径")
     args = parser.parse_args()
@@ -142,8 +363,6 @@ def main() -> int:
             return True
         except ImportError:
             return False
-
-    _ensure_pkg_resources()
 
     def _ensure_onnx_compat() -> bool:
         """确保 onnx 版本与 rknn-toolkit2 兼容（rknn-toolkit2 依赖顶层 onnx.mapping，新版 onnx 已移除）。
@@ -204,20 +423,36 @@ def main() -> int:
         os.execv(sys.executable, [sys.executable] + sys.argv)
         return True  # 不可达，仅满足类型检查
 
-    try:
-        from ultralytics import YOLO
-    except ImportError as exc:
-        if "pkg_resources" in str(exc) or "setuptools" in str(exc):
-            state.update(state="error", message="缺少 pkg_resources（setuptools），请执行：python -m pip install \"setuptools<=80.10.2\"")
-        else:
-            state.update(state="error", message="未安装 ultralytics，请先执行 pip install -r requirements.txt")
-        return 1
-
     src_path = Path(source)
     if not src_path.is_absolute():
         src_path = (base_dir / src_path).resolve()
     if not src_path.exists() or not src_path.is_file():
         state.update(state="error", message=f"源文件不存在：{source}")
+        return 1
+
+    kind = _infer_kind(config, src_path)
+    is_rec = kind == "rec"
+    source_version = str(config.get("source_version") or "").strip()
+    quant_req = str(config.get("quant") or "int8").strip().lower()
+    if quant_req not in ("int8", "fp16", "none"):
+        quant_req = "int8"
+
+    # 仅在需要 YOLO 导出时才导入 ultralytics（rec / 已有 onnx 直转不需要）
+    need_yolo = not (is_rec or src_path.suffix.lower() == ".onnx")
+    if need_yolo:
+        try:
+            from ultralytics import YOLO
+        except ImportError as exc:
+            if "pkg_resources" in str(exc) or "setuptools" in str(exc):
+                state.update(state="error", message="缺少 pkg_resources（setuptools），请执行：python -m pip install \"setuptools<=80.10.2\"")
+            else:
+                state.update(state="error", message="未安装 ultralytics，请先执行 pip install -r requirements.txt")
+            return 1
+    elif is_rec and fmt not in ("onnx", "rknn"):
+        state.update(state="error", message="车牌识别 rec 模型仅支持转换为 onnx / rknn 格式")
+        return 1
+    elif src_path.suffix.lower() == ".onnx" and fmt not in ("onnx", "rknn") and is_rec:
+        state.update(state="error", message="车牌识别 rec 模型仅支持转换为 onnx / rknn 格式")
         return 1
 
     # 自定义输出目录与名称（默认：源文件所在目录 + 源文件名）
@@ -237,6 +472,9 @@ def main() -> int:
     if fmt == "engine" and str(device).lower() == "cpu":
         device = "0"
 
+    actual_quant = ""
+    out_path: Path
+    meta_path: Path | None = None
     state.update(state="running", message=f"正在导出为 {fmt}…", progress=5)
 
     try:
@@ -244,11 +482,19 @@ def main() -> int:
             # 第零步：确保 onnx 版本与 rknn-toolkit2 兼容（不兼容时自动修复并重启自身进程）
             if not _ensure_onnx_compat():
                 return 1
-            # 第一步：导出 ONNX（rknn-toolkit2 从 ONNX 转换，opset 12 兼容性最佳）。
-            # 若输出目录已存在相同输入尺寸的 ONNX 文件则直接复用，避免重复导出耗时
-            imgsz = config.get("imgsz", 640)
+            # 第一步：准备 ONNX 中间文件（支持 ONNX 直入 / rec CRNN / YOLO 导出）
+            imgsz = int(config.get("imgsz", 640) or 640)
             onnx_candidate = out_dir / (out_name + ".onnx")
-            if _onnx_matches_imgsz(onnx_candidate, imgsz):
+            if src_path.suffix.lower() == ".onnx":
+                state.update(state="running", message="输入已是 ONNX，跳过导出…", progress=15)
+                onnx_out = src_path
+            elif is_rec:
+                if _onnx_matches_rec(onnx_candidate):
+                    state.update(state="running", message="正在加载已有 ONNX 中间文件…", progress=15)
+                    onnx_out = onnx_candidate
+                else:
+                    onnx_out = _export_rec_onnx(src_path, onnx_candidate, state)
+            elif _onnx_matches_imgsz(onnx_candidate, imgsz):
                 state.update(state="running", message="正在加载已有 ONNX 中间文件…", progress=15)
                 onnx_out = onnx_candidate
             else:
@@ -256,6 +502,14 @@ def main() -> int:
                 onnx_out = Path(
                     str(YOLO(str(src_path)).export(format="onnx", imgsz=imgsz, opset=12, dynamic=False, verbose=False))
                 )
+            if onnx_out != onnx_candidate and need_relocate:
+                # 源就在 out_dir 且同名时无需复制；否则保证中间 onnx 落在 out_dir 便于复用
+                try:
+                    if Path(onnx_out).resolve() != onnx_candidate.resolve():
+                        shutil.copy2(onnx_out, onnx_candidate)
+                        onnx_out = onnx_candidate
+                except Exception:
+                    pass
             state.update(state="running", message="正在加载 ONNX 模型…", progress=30)
             # 第二步：rknn-toolkit2 将 ONNX 转换为 RKNN（内部依赖 pkg_resources，先确保可用）
             if not _ensure_pkg_resources():
@@ -269,13 +523,25 @@ def main() -> int:
                 else:
                     state.update(state="error", message="未安装 rknn-toolkit2，无法转换 RKNN 格式，请先 pip install rknn-toolkit2")
                 return 1
-            platform = str(config.get("rknn_platform", "rk3588"))
+            platform = str(config.get("rknn_platform") or "rk3588").strip().lower()
+            if platform not in RKNN_PLATFORMS:
+                state.update(state="error", message=f"不支持的 RKNN 目标平台：{platform}（允许：{', '.join(RKNN_PLATFORMS)}）")
+                return 1
+            prep = RKNN_PREPROCESS.get(kind, RKNN_PREPROCESS["det"])
+            # 准备校准集（INT8 需要）
+            calib_txt = ""
+            if quant_req == "int8":
+                state.update(state="running", message="正在准备 INT8 校准集…", progress=32)
+                calib_txt = _prepare_calib(
+                    kind, source_version, imgsz,
+                    str(config.get("calibrate") or ""), base_dir, out_name, state,
+                )
             out = out_dir / (out_name + ".rknn")
             rknn = RKNN(verbose=False)
             try:
                 rknn.config(
-                    mean_values=[[0, 0, 0]],
-                    std_values=[[255, 255, 255]],
+                    mean_values=[prep["mean"]],
+                    std_values=[prep["std"]],
                     target_platform=platform,
                     # rknn-toolkit2 2.3.2 的 fuse_mul_into_sdpa 融合规则对含 SDPA 注意力
                     # 模块的模型（如 YOLOv11）有 bug，构建时报
@@ -286,7 +552,15 @@ def main() -> int:
                 if rknn.load_onnx(model=str(onnx_out)) != 0:
                     raise RuntimeError("加载 ONNX 模型失败")
                 # 构建 IR 图在 CPU 上进行，首次构建可能需要数分钟，先更新状态避免用户误以为卡死
-                state.update(state="running", message="正在构建 RKNN 模型（首次构建可能需要数分钟，请耐心等待）…", progress=45)
+                do_quant = bool(quant_req == "int8" and calib_txt)
+                if quant_req == "int8" and not calib_txt:
+                    state.update(state="running", message="没有可用校准集，自动回退为 FP16 构建…", progress=40)
+                state.update(
+                    state="running",
+                    message=("正在构建 RKNN 模型（INT8 量化，首次构建可能需要数分钟，请耐心等待）…"
+                             if do_quant else "正在构建 RKNN 模型（FP16，首次构建可能需要数分钟，请耐心等待）…"),
+                    progress=45,
+                )
                 # 构建期间用后台线程平滑推进进度（45 → 80），让用户直观看到仍在进行。
                 # 注意：pump 与主线程并发写 state 文件存在竞态（可能覆盖 completed），
                 # 故主线程用 done 事件通知 pump 立即退出，确保 completed 为最后一次写入。
@@ -303,10 +577,22 @@ def main() -> int:
                 pump = threading.Thread(target=_progress_pump, daemon=True)
                 pump.start()
                 try:
-                    if rknn.build(do_quantization=False) != 0:
+                    try:
+                        if do_quant:
+                            rc = rknn.build(do_quantization=True, dataset=calib_txt)
+                        else:
+                            rc = rknn.build(do_quantization=False)
+                    except Exception as quant_exc:
+                        if do_quant:
+                            state.update(state="running", message=f"INT8 量化构建失败（{quant_exc}），回退 FP16 重试…", progress=42)
+                            do_quant = False
+                            rc = rknn.build(do_quantization=False)
+                        else:
+                            raise
+                    if rc != 0:
                         raise RuntimeError("构建 RKNN 模型失败")
+                    actual_quant = "int8" if do_quant else "fp16"
                     state.update(state="running", message="正在导出 RKNN 文件…", progress=85)
-                    import shutil
                     # rknn-toolkit2 不同版本导出行为差异很大：有的把输出路径当目录写入
                     # <名称>/best.rknn，有的写成 <名称>_best.rknn 单文件。先记录导出前已有的
                     # .rknn 产物，导出后若目标文件未生成，则把「新产生」的产物归位到目标文件。
@@ -361,6 +647,57 @@ def main() -> int:
             finally:
                 rknn.release()
             out_path = out
+            meta_path = _write_meta(kind, imgsz, out_path)
+
+        elif fmt == "onnx":
+            imgsz = int(config.get("imgsz", 640) or 640)
+            onnx_target = out_dir / (out_name + ".onnx")
+            if src_path.suffix.lower() == ".onnx":
+                state.update(state="running", message="输入已是 ONNX，直接归位…", progress=40)
+                if src_path.resolve() != onnx_target.resolve():
+                    shutil.copy2(src_path, onnx_target)
+                out_path = onnx_target
+            elif is_rec:
+                if onnx_target.exists() and _onnx_matches_rec(onnx_target) and not need_relocate:
+                    state.update(state="running", message="复用已有 ONNX 中间文件…", progress=40)
+                else:
+                    out_path = _export_rec_onnx(src_path, onnx_target, state)
+                out_path = onnx_target
+            else:
+                state.update(state="running", message="正在导出为 onnx…", progress=15)
+                done = threading.Event()
+
+                def _progress_pump_onnx() -> None:
+                    p = 15
+                    while p < 85 and not done.is_set() and not stop_event["stop"]:
+                        if done.wait(5):
+                            return
+                        p += 1
+                        state.update(progress=p)
+
+                pump = threading.Thread(target=_progress_pump_onnx, daemon=True)
+                pump.start()
+                try:
+                    exported = Path(
+                        str(
+                            YOLO(str(src_path)).export(
+                                format="onnx",
+                                imgsz=imgsz,
+                                device=device,
+                                verbose=False,
+                            )
+                        )
+                    )
+                finally:
+                    done.set()
+                if exported.resolve() != onnx_target.resolve():
+                    if onnx_target.exists():
+                        onnx_target.unlink()
+                    shutil.move(str(exported), str(onnx_target))
+                out_path = onnx_target
+            state.update(progress=95)
+            meta_path = _write_meta(kind, imgsz, out_path)
+
         else:
             # NCNN 首次导出需下载 pnnx 工具链、OpenVINO 转换耗时，过程无反馈容易误以为卡死。
             # 提示可能耗时，并用后台线程平滑推进进度（15 → 85）。
@@ -396,7 +733,6 @@ def main() -> int:
             # 自定义输出目录/名称：导出产物默认在源文件目录（以源文件名命名），
             # 目标位置不同或名称不同时移动/重命名到目标位置（目录型保留 _openvino_model 等后缀）
             if need_relocate:
-                import shutil
                 if out_path.is_dir():
                     dest = out_dir / (out_name + out_path.name[len(src_path.stem):])
                     if dest.exists():
@@ -416,10 +752,55 @@ def main() -> int:
             rel = str(out.relative_to(base_dir)).replace("\\", "/")
         except ValueError:
             rel = str(out)
+        meta_rel = ""
+        if meta_path is not None and meta_path.exists():
+            try:
+                meta_rel = str(meta_path.relative_to(base_dir)).replace("\\", "/")
+            except ValueError:
+                meta_rel = str(meta_path)
+
+        # 登记产物（配置了训练源版本时）
+        artifact_info: dict[str, Any] = {}
+        if source_version:
+            try:
+                from . import label_store as store
+
+                platform = str(config.get("rknn_platform") or "rk3588").strip().lower() if fmt == "rknn" else "generic"
+                quant_tag = actual_quant if fmt == "rknn" else ""
+                art = store.register_artifact(
+                    source_version=source_version,
+                    kind=kind,
+                    format=fmt,
+                    platform=platform,
+                    quant=quant_tag,
+                    path=str(out),
+                    meta_path=str(meta_path) if meta_path and meta_path.exists() else "",
+                    sha256=_sha256(out) if out.is_file() else "",
+                    size=out.stat().st_size if out.is_file() else 0,
+                )
+                artifact_info = {
+                    "id": art["id"],
+                    "platform": art["platform"],
+                    "format": art["format"],
+                    "quant": art["quant"],
+                    "sha256": art["sha256"],
+                    "size": art["size"],
+                }
+                state.update(state="running", message=f"已登记产物：{art['format']}/{art['platform']}/{art['quant'] or '-'}", progress=98)
+            except Exception as reg_exc:
+                print(f"登记产物失败: {reg_exc}", file=sys.stderr)
+
         state.update(
             state="completed",
             progress=100.0,
             output=rel,
+            meta=meta_rel,
+            meta_path=meta_rel,
+            kind=kind,
+            format=fmt,
+            platform=artifact_info.get("platform") or (str(config.get("rknn_platform") or "rk3588").lower() if fmt == "rknn" else "generic"),
+            quant=actual_quant if fmt == "rknn" else "",
+            artifact=artifact_info or None,
             message="转换完成",
         )
     except Exception as exc:

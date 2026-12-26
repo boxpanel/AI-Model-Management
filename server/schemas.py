@@ -101,6 +101,10 @@ class ConvertStartRequest(BaseModel):
     imgsz: int = 640
     device: str = "cpu"
     rknn_platform: str = "rk3588"  # RKNN 目标平台，如 rk3588 / rk3576 / rk3568 / rk3399pro
+    quant: str = "int8"  # RKNN 量化方式：int8 / fp16 / none（无校准集时自动回退 fp16）
+    calibrate: str = ""  # 校准集目录或 txt（空 = 自动从标注样本抽取）
+    kind: str = ""  # 模型类型 det / pdet / rec（rec 使用 CRNN 专用导出）
+    source_version: str = ""  # 训练源版本（用于登记 model_artifacts）
     name: str = ""  # 自定义保存名称（空 = 源文件名）
     output_dir: str = ""  # 自定义保存目录（空 = 源文件所在目录）
 
