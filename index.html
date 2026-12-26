@@ -234,7 +234,7 @@
             <div class="table-wrap"><table class="lb-table"><thead><tr><th>设备</th><th>平台</th><th>类型</th><th>格式/后端</th><th>模型</th><th>SHA256</th><th>云端版本</th><th>状态</th></tr></thead><tbody id="lb-device-model-body"></tbody></table></div>
           </section>
           <section class="card">
-            <div class="list-head"><h2>客户端缺失模型请求</h2><span class="text-small" id="lb-request-status">客户端拉取模型但服务端无匹配产物时自动记录，便于及时补充/转换产物</span></div>
+            <div class="list-head"><h2>客户端缺失模型请求</h2><span class="text-small" id="lb-request-status">客户端请求缺失产物时自动记录并后台转换所需格式（onnx / rknn），转换完成后客户端自动拉取</span></div>
             <div class="table-wrap"><table class="lb-table"><thead><tr><th>最近请求</th><th>设备</th><th>类型</th><th>平台</th><th>格式</th><th>后端/加速器</th><th>次数</th><th>说明</th><th>操作</th></tr></thead><tbody id="lb-request-body"></tbody></table></div>
           </section>
         </div>
@@ -2055,6 +2055,7 @@
     const lbState = { tab: 'pending', kind: 'rec', offset: 0, limit: 60, clsKind: 'det', det: {}, lastCls: 'person', inited: false, job: null, models: [] };
     const lbClasses = { det: [], pdet: [] };
     let lbDrag = null, lbQuadDrag = null, lbCountryList = [{ code: 'CN', name: '中国' }];
+    let lbAutoTimer = null;
 
     function esc(s) {
       return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -2594,14 +2595,36 @@
     async function loadLbModelRequests() {
       const body = lbEl('lb-request-body');
       if (!body) return;
+      if (lbAutoTimer) { clearTimeout(lbAutoTimer); lbAutoTimer = null; }
       try {
-        const data = await api(`${LB_API}/models/requests`);
+        const [data, ac] = await Promise.all([
+          api(`${LB_API}/models/requests`),
+          api(`${LB_API}/models/auto-convert`).catch(() => ({}))
+        ]);
         const items = data.items || [];
         const statusEl = lbEl('lb-request-status');
         if (statusEl) {
-          statusEl.textContent = items.length
-            ? `有 ${items.length} 条待处理缺失请求（客户端拉取模型但服务端无匹配产物）`
-            : '客户端拉取模型但服务端无匹配产物时自动记录，便于及时补充/转换产物';
+          const parts = [];
+          parts.push(items.length ? `待处理缺失请求 ${items.length} 条` : '暂无缺失请求');
+          if (ac && ac.enabled === false) {
+            parts.push('自动转换已关闭');
+          } else {
+            const running = ac.running || [];
+            const queued = Number(ac.queued || 0);
+            const failed = ac.failed || [];
+            if (running.length) {
+              const cur = running[0];
+              parts.push(`自动转换中：${cur.target || ''}${cur.message ? '（' + cur.message + '）' : ''}${running.length > 1 ? ` 等 ${running.length} 个` : ''}`);
+            } else if (queued) {
+              parts.push(`自动转换排队 ${queued} 个`);
+            } else {
+              parts.push('自动转换已开启');
+            }
+            if (failed.length) parts.push(`失败 ${failed.length} 个（${Math.round(ac.cooldown_seconds || 300)} 秒后自动重试）`);
+            const recentOk = (ac.recent || []).find((r) => r.ok && !r.skipped);
+            if (recentOk && !running.length) parts.push(`最近自动转换完成：${recentOk.target || ''}`);
+          }
+          statusEl.textContent = parts.join(' · ');
         }
         body.innerHTML = items.length ? items.map((r) => `<tr>
           <td style="font-size:12px">${lbFmtTime(r.last_seen)}</td>
@@ -2614,6 +2637,12 @@
           <td style="font-size:12px">${esc(r.reason || '-')}</td>
           <td><button class="btn-link" type="button" onclick="lbDeleteRequest(${r.id})">忽略</button></td>
         </tr>`).join('') : `<tr><td colspan="9" style="color:var(--muted)">暂无缺失模型请求</td></tr>`;
+        if ((ac.running || []).length || Number(ac.queued || 0) > 0) {
+          // 自动转换进行中时定时刷新页面，转换完成后自动显示新产物
+          lbAutoTimer = setTimeout(() => {
+            if (lbState.tab === 'train') loadLbModels();
+          }, 5000);
+        }
       } catch (err) {
         console.error(err);
       }

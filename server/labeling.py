@@ -758,7 +758,9 @@ def latest_model(request: Request, kind: str = "rec", platform: str = "", format
     - 不带 platform/format：保持旧行为，返回当前 active 的 .pt/.pth 源权重；
     - 带参数：pt/pth/torch 返回源权重；其他格式按 (kind, platform, format) 查
       model_artifacts（精确 > 同代兼容 > 通用，fp16 > int8 > 空）；
-    - 找不到匹配产物时返回 {"model": null}，并记录一条「缺失模型请求」供管理员补充。
+    - 找不到匹配产物（含文件缺失/sha 与记录不一致的失效产物）时返回 {"model": null}，
+      记录一条「缺失模型请求」，并触发后台按需自动转换为客户端所需格式，转换完成后
+      客户端下次轮询即可拉取。
     """
     plat_req = str(platform or "").strip().lower()
     fmt_req = str(format or "").strip().lower()
@@ -859,6 +861,26 @@ def latest_model(request: Request, kind: str = "rec", platform: str = "", format
 @router.get("/models/mismatch")
 def models_mismatch() -> dict:
     return {"items": store.device_model_mismatch()}
+
+
+@router.get("/models/auto-convert")
+def auto_convert_status() -> dict:
+    """自动转换状态（客户端请求缺失产物时后台按需转换的队列/进度/最近结果）。"""
+    try:
+        from . import label_auto_convert
+
+        return label_auto_convert.status()
+    except Exception as exc:
+        return {
+            "enabled": False,
+            "error": str(exc),
+            "running": [],
+            "pending": [],
+            "queued": 0,
+            "failed": [],
+            "recent": [],
+            "cooldown_seconds": 300,
+        }
 
 
 @router.get("/models/requests")

@@ -17,7 +17,8 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-DATA_DIR = Path(os.getenv("CLOUD_DATA_DIR", str(Path(__file__).resolve().parent.parent / "label_data")))
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = Path(os.getenv("CLOUD_DATA_DIR", str(BASE_DIR / "label_data")))
 SAMPLES_DIR = DATA_DIR / "samples"
 MODELS_DIR = DATA_DIR / "models"
 LOGS_DIR = DATA_DIR / "logs"
@@ -862,12 +863,57 @@ def list_artifacts(kind: str | None = None, source_version: str | None = None,
     return [_row_artifact(r) for r in rows]  # type: ignore[misc]
 
 
+_ARTIFACT_SHA_CACHE: dict[tuple[str, int, int, int, str], bool] = {}
+
+
+def artifact_file_valid(art: dict) -> bool:
+    """校验产物文件存在且大小/sha256 与记录一致（sha 结果按文件 mtime 缓存）。
+
+    文件被覆盖或丢失时返回 False，find_artifact 会忽略该记录，latest 返回 null 并触发
+    按需自动转换，转换完成后 register_artifact 会覆盖更新这条失效记录（自愈）。
+    """
+    raw = str(art.get("path") or "").strip()
+    if not raw:
+        return False
+    p = Path(raw)
+    if not p.is_absolute():
+        p = BASE_DIR / p
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    if not p.is_file():
+        return False
+    size = int(art.get("size") or 0)
+    if size and st.st_size != size:
+        return False
+    sha = (art.get("sha256") or "").strip().lower()
+    if not sha:
+        return True
+    key = (str(p), int(st.st_mtime_ns), int(st.st_ctime_ns), int(st.st_size), sha)
+    cached = _ARTIFACT_SHA_CACHE.get(key)
+    if cached is None:
+        try:
+            h = hashlib.sha256()
+            with p.open("rb") as f:
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    h.update(chunk)
+            cached = h.hexdigest() == sha
+        except OSError:
+            cached = False
+        if len(_ARTIFACT_SHA_CACHE) >= 256:
+            _ARTIFACT_SHA_CACHE.clear()
+        _ARTIFACT_SHA_CACHE[key] = cached
+    return bool(cached)
+
+
 def find_artifact(source_version: str, kind: str, format: str, platform: str = "",
                   quant: str | None = None) -> dict | None:
     """按平台优先级（精确 > 同代兼容 > 通用）与量化偏好（fp16 > int8 > 空）选择产物。
 
-    quant 仅对 RKNN 生效：明确请求 fp16 而云端只有 int8 时返回 None（避免下发输出层量化
-    可能失效的 int8，交由 latest 触发按需转换）；请求 int8 无货时可回退到 fp16。
+    - 文件不存在/大小或 sha256 与记录不一致的产物视为不可用，不参与选择（触发自愈转换）；
+    - quant 仅对 RKNN 生效：明确请求 fp16 而云端只有 int8 时返回 None（避免下发输出层量化
+      可能失效的 int8，交由 latest 触发按需转换）；请求 int8 无货时可回退到 fp16。
     """
     fmt = (format or "").strip().lower()
     plat = _norm_platform(platform)
@@ -880,6 +926,7 @@ def find_artifact(source_version: str, kind: str, format: str, platform: str = "
             (source_version, kind, fmt),
         ).fetchall()
     items = [_row_artifact(r) for r in rows]
+    items = [a for a in items if artifact_file_valid(a)]
     if fmt == "rknn" and quant is not None and str(quant).strip():
         q_want = str(quant).strip().lower()
         exact = [a for a in items if (a.get("quant") or "").strip().lower() == q_want]
