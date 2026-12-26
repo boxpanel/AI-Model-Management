@@ -335,8 +335,8 @@
           <div>
             <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">量化方式</label>
             <select id="convert-quant" style="width:100%;box-sizing:border-box">
-              <option value="int8">INT8（默认，无校准集自动回退 FP16）</option>
-              <option value="fp16">FP16</option>
+              <option value="fp16">FP16（默认，精度稳定）</option>
+              <option value="int8">INT8（混合精度，无校准集自动回退 FP16）</option>
             </select>
           </div>
         </div>
@@ -1648,7 +1648,7 @@
         };
         if (fmt === 'rknn') {
           payload.rknn_platform = (document.getElementById('convert-rknn-platform') || {}).value || 'rk3588';
-          payload.quant = (document.getElementById('convert-quant') || {}).value || 'int8';
+          payload.quant = (document.getElementById('convert-quant') || {}).value || 'fp16';
         }
         const result = await api(convertEndpoint, {
           method: 'POST',

@@ -57,8 +57,9 @@ PLATFORM_COMPAT = {
 }
 GENERIC_PLATFORMS = ("", "generic", "any")
 PT_FORMATS = ("pt", "pth", "torch")
-# 同优先级量化偏好顺序：int8 > fp16 > 空
-QUANT_ORDER = {"int8": 0, "fp16": 1, "": 2}
+# 同优先级量化偏好顺序：fp16 > int8 > 空
+# RKNN 的 INT8 对 YOLO 输出层（bbox + 置信度混在同一张量）容易量化失真，默认优先下发 fp16
+QUANT_ORDER = {"fp16": 0, "int8": 1, "": 2}
 # RKNN 允许的目标平台（与 rknn-toolkit2 保持一致）
 RKNN_PLATFORMS = (
     "rk3562", "rk3566", "rk3568", "rk3576", "rk3588", "rk3588s",
@@ -833,6 +834,12 @@ def get_artifact(artifact_id: int) -> dict | None:
     return _row_artifact(row)
 
 
+def delete_artifact(artifact_id: int) -> bool:
+    with _conn() as conn:
+        cur = conn.execute("DELETE FROM model_artifacts WHERE id = ?", (int(artifact_id),))
+        return cur.rowcount > 0
+
+
 def list_artifacts(kind: str | None = None, source_version: str | None = None,
                    format: str | None = None) -> list[dict]:
     sql = "SELECT * FROM model_artifacts"
@@ -857,7 +864,11 @@ def list_artifacts(kind: str | None = None, source_version: str | None = None,
 
 def find_artifact(source_version: str, kind: str, format: str, platform: str = "",
                   quant: str | None = None) -> dict | None:
-    """按平台优先级（精确 > 同代兼容 > 通用）与量化偏好（int8 > fp16 > 空）选择产物。"""
+    """按平台优先级（精确 > 同代兼容 > 通用）与量化偏好（fp16 > int8 > 空）选择产物。
+
+    quant 仅对 RKNN 生效：明确请求 fp16 而云端只有 int8 时返回 None（避免下发输出层量化
+    可能失效的 int8，交由 latest 触发按需转换）；请求 int8 无货时可回退到 fp16。
+    """
     fmt = (format or "").strip().lower()
     plat = _norm_platform(platform)
     if not source_version or not kind or not fmt:
@@ -869,12 +880,15 @@ def find_artifact(source_version: str, kind: str, format: str, platform: str = "
             (source_version, kind, fmt),
         ).fetchall()
     items = [_row_artifact(r) for r in rows]
-    if quant is not None and str(quant).strip():
+    if fmt == "rknn" and quant is not None and str(quant).strip():
         q_want = str(quant).strip().lower()
         exact = [a for a in items if (a.get("quant") or "").strip().lower() == q_want]
-        # 量化只作为优先项：请求的量化不存在时回退到其他可用量化，避免客户端一直拿不到模型
         if exact:
             items = exact
+        elif q_want == "fp16":
+            # 客户端明确要 fp16：不要降级成 int8
+            return None
+        # 其他量化请求（如 int8）不存在时允许回退到其他可用量化（通常是 fp16）
     if not items:
         return None
     compat = set(PLATFORM_COMPAT.get(plat, ())) if plat else set()

@@ -128,6 +128,27 @@ def _publish_artifact(source_version: str, kind: str, fmt: str, platform: str, q
     return True
 
 
+def _publish_rknn_quants(source_version: str, kind: str, stem: str, platform: str,
+                         meta_base: Path, imgsz: int, rknn_dir: Path,
+                         dry_run: bool) -> bool:
+    """发布带量化后缀的 RKNN 产物（优先 fp16/int8 两个文件，兼容旧命名 {stem}_{platform}.rknn）。"""
+    published = False
+    for quant in ("fp16", "int8"):
+        cand = rknn_dir / f"{stem}_{platform}_{quant}.rknn"
+        if not cand.is_file():
+            continue
+        q_meta = rknn_dir / f"{cand.stem}.meta.json"
+        meta = q_meta if q_meta.is_file() else meta_base
+        published = _publish_artifact(source_version, kind, "rknn", platform, quant,
+                                      cand, meta, imgsz, dry_run) or published
+    if not published:
+        legacy = rknn_dir / f"{stem}_{platform}.rknn"
+        if legacy.is_file():
+            published = _publish_artifact(source_version, kind, "rknn", platform, "int8",
+                                          legacy, meta_base, imgsz, dry_run)
+    return published
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="登记并发布内置源模型与现成 rknn/onnx 产物")
     parser.add_argument("--weights-dir", default=str(BASE_DIR / "models"), help="源权重目录（yolo26s.pt 等）")
@@ -163,19 +184,16 @@ def main() -> int:
         for kind, stem, imgsz in specs:
             src_ver = versions.get(kind) or next((v for v, k, _, _ in SOURCES if k == kind), "")
             meta_file = rknn_dir / f"{stem}.meta.json"
-            _publish_artifact(src_ver, kind, "rknn", platform, "int8",
-                              rknn_dir / f"{stem}_{platform}.rknn", meta_file, imgsz, args.dry_run)
+            _publish_rknn_quants(src_ver, kind, stem, platform, meta_file, imgsz,
+                                 rknn_dir, args.dry_run)
             _publish_artifact(src_ver, kind, "onnx", "generic", "",
                               rknn_dir / f"{stem}.onnx", meta_file, imgsz, args.dry_run)
         # rec：优先 RKNN，没有则只发布 ONNX 兜底
         rec_ver = versions.get("rec") or next((v for v, k, _, _ in SOURCES if k == "rec"), "")
         rec_meta = rknn_dir / "plate_rec.meta.json"
-        rec_rknn = rknn_dir / f"plate_rec_{platform}.rknn"
-        if rec_rknn.is_file():
-            _publish_artifact(rec_ver, "rec", "rknn", platform, "int8", rec_rknn, rec_meta,
-                              rules.INPUT_H, args.dry_run)
-        else:
-            print(f"[提示] 未找到 {rec_rknn.name}，RKNN 设备的车牌识别暂用 ONNX 兜底")
+        if not _publish_rknn_quants(rec_ver, "rec", "plate_rec", platform, rec_meta,
+                                    rules.INPUT_H, rknn_dir, args.dry_run):
+            print(f"[提示] 未找到 plate_rec_{platform}*.rknn，RKNN 设备的车牌识别暂用 ONNX 兜底")
         _publish_artifact(rec_ver, "rec", "onnx", "generic", "",
                           rknn_dir / "plate_rec.onnx", rec_meta, rules.INPUT_H, args.dry_run)
     else:

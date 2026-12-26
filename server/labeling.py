@@ -757,7 +757,7 @@ def latest_model(request: Request, kind: str = "rec", platform: str = "", format
 
     - 不带 platform/format：保持旧行为，返回当前 active 的 .pt/.pth 源权重；
     - 带参数：pt/pth/torch 返回源权重；其他格式按 (kind, platform, format) 查
-      model_artifacts（精确 > 同代兼容 > 通用，int8 > fp16 > 空）；
+      model_artifacts（精确 > 同代兼容 > 通用，fp16 > int8 > 空）；
     - 找不到匹配产物时返回 {"model": null}，并记录一条「缺失模型请求」供管理员补充。
     """
     plat_req = str(platform or "").strip().lower()
@@ -967,8 +967,10 @@ def _convert_start_one(converter, ConvertStartRequest, model: dict, src: Path, b
         imgsz = 640
     if fmt == "rknn":
         default_name = f"{src.stem}_{platform}" if platform else src.stem
+        default_quant = "fp16"
     else:
         default_name = src.stem
+        default_quant = "int8"
     name = str(body.get("name") or "").strip() or default_name
     req = ConvertStartRequest(
         path=str(src),
@@ -976,7 +978,7 @@ def _convert_start_one(converter, ConvertStartRequest, model: dict, src: Path, b
         imgsz=imgsz,
         device=str(body.get("device") or "cpu"),
         rknn_platform=platform or str(body.get("rknn_platform") or "rk3588").lower(),
-        quant=str(body.get("quant") or "int8").lower(),
+        quant=str(body.get("quant") or default_quant).lower(),
         calibrate=str(body.get("calibrate") or ""),
         kind=kind,
         source_version=str(model.get("version") or ""),
@@ -1041,10 +1043,13 @@ async def convert_model(version: str, request: Request) -> dict:
     try:
         for plat in platforms:
             b = dict(body)
-            if len(platforms) > 1:
-                # 多平台批量转换：输出文件名拼接平台后缀，避免互相覆盖
+            if fmt == "rknn":
+                # RKNN 产物名统一带上平台后缀（量化后缀由 convert_worker 按实际 int8/fp16 追加），
+                # 避免自定义名称或批量转换时不同平台产物互相覆盖
                 base_name = str(body.get("name") or "").strip() or src.stem
-                b["name"] = f"{base_name}_{plat}"
+                if not base_name.endswith(f"_{plat}"):
+                    base_name = f"{base_name}_{plat}"
+                b["name"] = base_name
             jobs.append(_convert_start_one(converter, ConvertStartRequest, model, src, b, fmt, plat))
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))

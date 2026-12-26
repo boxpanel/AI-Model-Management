@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import sys
@@ -503,6 +504,11 @@ def main() -> int:
     # 名称不允许包含路径分隔符：仓库显示名带「任务/」前缀时，直接用作名称会把文件名
     # 当成子目录写入（或与源名拼接出 yolo-exp-001_xxx 这类错误文件名），统一清洗为单层文件名
     out_name = out_name.replace("/", "_").replace("\\", "_").strip(" .") or src_path.stem
+    # RKNN 产物按量化类型隔离文件名（int8 / fp16 不共用输出文件，避免后转换的覆盖先转换的，
+    # 否则 model_artifacts 记录的 sha256/size 会与实际下载文件不一致）。
+    # 调用方可能已带 _int8/_fp16 后缀，先去掉，后面按实际量化类型统一追加。
+    if fmt == "rknn":
+        out_name = re.sub(r"_(int8|fp16)$", "", out_name)
     # 导出产物默认落在源文件目录并以源文件名命名；仅在目标位置与默认不一致时才需要移动/重命名
     need_relocate = str(out_dir) != str(src_path.parent.resolve()) or out_name != src_path.stem
 
@@ -575,7 +581,8 @@ def main() -> int:
                     kind, source_version, imgsz,
                     str(config.get("calibrate") or ""), base_dir, out_name, state,
                 )
-            out = out_dir / (out_name + ".rknn")
+            # 输出文件名在确定实际量化类型（int8/fp16）后再生成，确保两种量化产物互不覆盖
+            out: Path
             rknn = RKNN(verbose=False)
             try:
                 rknn.config(
@@ -618,7 +625,10 @@ def main() -> int:
                 try:
                     try:
                         if do_quant:
-                            rc = rknn.build(do_quantization=True, dataset=calib_txt)
+                            # 输出层混合精度：det/pdet 的 output0 把 bbox 坐标和类别置信度混在同一张量，
+                            # 整层共用 int8 scale 会把 0~1 的置信度全部舍入成 0（导致 0 检出）。
+                            # auto_hybrid=True 让 rknn-toolkit2 自动把量化误差敏感的层保留为浮点。
+                            rc = rknn.build(do_quantization=True, dataset=calib_txt, auto_hybrid=True)
                         else:
                             rc = rknn.build(do_quantization=False)
                     except Exception as quant_exc:
@@ -631,6 +641,7 @@ def main() -> int:
                     if rc != 0:
                         raise RuntimeError("构建 RKNN 模型失败")
                     actual_quant = "int8" if do_quant else "fp16"
+                    out = out_dir / f"{out_name}_{actual_quant}.rknn"
                     state.update(state="running", message="正在导出 RKNN 文件…", progress=85)
                     # rknn-toolkit2 不同版本导出行为差异很大：有的把输出路径当目录写入
                     # <名称>/best.rknn，有的写成 <名称>_best.rknn 单文件。先记录导出前已有的

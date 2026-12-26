@@ -82,8 +82,8 @@ def _run_one(converter, item: dict) -> bool:
     plat = item["platform"]
     quant = item["quant"]
     target = f"{kind}/{fmt}/{plat or 'generic'}"
-    # 已存在任意可用量化产物（可能是其他并发任务刚生成的）则直接跳过
-    if store.find_artifact(version, kind, fmt, platform=plat) is not None:
+    # 已存在满足本次请求的量化产物（可能是其他并发任务刚生成的）则直接跳过
+    if store.find_artifact(version, kind, fmt, platform=plat, quant=quant or None) is not None:
         return True
     source = item.get("source") or ""
     if not source or not Path(source).is_file():
@@ -97,7 +97,7 @@ def _run_one(converter, item: dict) -> bool:
                 imgsz=int(item.get("imgsz") or 640),
                 device="cpu",
                 rknn_platform=plat or "rk3588",
-                quant=quant or "int8",
+                quant=quant or ("fp16" if fmt == "rknn" else "int8"),
                 calibrate="",
                 kind=kind,
                 source_version=version,
@@ -158,10 +158,17 @@ def maybe_auto_convert(kind: str, fmt: str, platform: str = "", quant: str = "",
     version = str(active.get("version") or "")
     if not version:
         return None
-    # 只要已有该平台/格式的任一量化产物（或已排队）就不再重复转换
-    if store.find_artifact(version, kind, fmt, platform=plat) is not None:
+    quant = (quant or "").strip().lower()
+    if fmt == "rknn":
+        # RKNN 默认优先转换/下发 fp16（INT8 对 YOLO 输出层易失真）
+        if quant not in ("int8", "fp16"):
+            quant = "fp16"
+    else:
+        quant = ""
+    # 只要已有该平台/格式且满足请求量化的产物（或已排队）就不再重复转换
+    if store.find_artifact(version, kind, fmt, platform=plat, quant=quant or None) is not None:
         return None
-    key = (version, kind, fmt, plat or "generic", (quant or "").strip().lower())
+    key = (version, kind, fmt, plat or "generic", quant)
     now = time.time()
     with _lock:
         if key in _pending:
@@ -185,7 +192,7 @@ def maybe_auto_convert(kind: str, fmt: str, platform: str = "", quant: str = "",
         "kind": kind,
         "format": fmt,
         "platform": plat,
-        "quant": quant or "int8",
+        "quant": quant,
         "imgsz": resolved_imgsz,
         "name": name,
         "source": str(source),
