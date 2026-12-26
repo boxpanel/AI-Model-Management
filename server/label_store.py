@@ -911,13 +911,19 @@ def artifact_to_model_payload(artifact: dict, meta: dict | None = None) -> dict:
     version = artifact.get("source_version") or ""
     plat = artifact.get("platform") or "generic"
     quant_tag = artifact.get("quant") or ""
-    ver_name = version
+    # 展示用版本名去掉源权重扩展名，避免出现 det-xxx.pt-rk3568-int8 这类双后缀
+    base_ver = version
+    for ext in (".pt", ".pth"):
+        if base_ver.lower().endswith(ext):
+            base_ver = base_ver[: -len(ext)]
+            break
+    ver_name = base_ver
     if plat and plat != "generic":
-        ver_name = f"{version}-{plat}"
+        ver_name = f"{base_ver}-{plat}"
         if quant_tag:
             ver_name = f"{ver_name}-{quant_tag}"
     elif quant_tag:
-        ver_name = f"{version}-{quant_tag}"
+        ver_name = f"{base_ver}-{quant_tag}"
     payload = {
         "id": artifact.get("id"),
         "version": ver_name,

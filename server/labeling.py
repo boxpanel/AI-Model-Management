@@ -764,6 +764,11 @@ def _source_weight_payload(model: dict, kind: str, fmt: str, platform: str, back
     payload["quant"] = ""
     payload["backend"] = backend or ""
     try:
+        weight = Path(str(model.get("path") or ""))
+        payload["size"] = weight.stat().st_size if weight.is_file() else 0
+    except OSError:
+        payload["size"] = 0
+    try:
         imgsz = int((model.get("metrics") or {}).get("imgsz") or 640)
     except (TypeError, ValueError):
         imgsz = 640
