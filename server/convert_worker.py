@@ -157,9 +157,29 @@ def _prepare_calib(kind: str, source_version: str, imgsz: int,
         from . import label_store as store
         from . import label_rules as rules
 
-        samples = store.labeled_samples(kind=kind)
+        samples = list(store.labeled_samples(kind=kind))
+        seen = {it.get("id") for it in samples}
+
+        def _extend(rows: list[dict]) -> None:
+            for row in rows:
+                rid = row.get("id")
+                if rid in seen:
+                    continue
+                seen.add(rid)
+                item = dict(row)
+                item["image_path"] = str(store.SAMPLES_DIR / str(item.get("image") or ""))
+                samples.append(item)
+                if len(samples) >= 400:
+                    return
+
+        # 已标注样本不足时用同类型待标注/已忽略样本补齐（INT8 校准只需要图片，不依赖标注）
+        if len(samples) < 400:
+            _extend(store.list_samples(kind=kind, limit=500))
+        # 同类型仍不足时再兜底用其他类型的样本图片
+        if len(samples) < 80:
+            _extend(store.list_samples(limit=500))
     except Exception as exc:
-        state.update(state="running", message=f"读取标注样本失败（{exc}），将回退 FP16")
+        state.update(state="running", message=f"读取校准样本失败（{exc}），将回退 FP16")
         return ""
     if not samples:
         return ""
