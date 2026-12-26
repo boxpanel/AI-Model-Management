@@ -283,6 +283,538 @@ def _write_meta(kind: str, imgsz: int, out_path: Path, src_path: Path | None = N
     return meta_path
 
 
+def _with_legacy_numpy_promotion(fn):
+    """NumPy 2 的 type promotion 会导致 rknn auto_hybrid 不保留任何浮点层，兼容切换为 legacy。"""
+    import numpy as np
+
+    getter = getattr(np, "_get_promotion_state", None)
+    setter = getattr(np, "_set_promotion_state", None)
+    if not getter or not setter:
+        return fn()
+    try:
+        prev = getter()
+    except Exception:
+        return fn()
+    if prev == "legacy":
+        return fn()
+    try:
+        setter("legacy")
+    except Exception:
+        return fn()
+    try:
+        return fn()
+    finally:
+        try:
+            setter(prev)
+        except Exception:
+            pass
+
+
+def _onnx_output_names(onnx_path: Path) -> list[str]:
+    """读取 ONNX 图输出张量名（YOLO 为 output0，车牌识别为 chars/color）。"""
+    try:
+        import onnx
+
+        model = onnx.load(str(onnx_path))
+        return [str(o.name) for o in model.graph.output if getattr(o, "name", "")]
+    except Exception:
+        return []
+
+
+def _inject_custom_quantize_float16(cfg_path: Path, layer_names: list[str]) -> list[str]:
+    """把指定输出张量写入 hybrid 量化配置的 custom_quantize_layers，保持 float16。
+
+    rknn-toolkit2 2.x 生成的 *.quantization.cfg 使用顶层 custom_quantize_layers 字典：
+        custom_quantize_layers:
+          output0: float16
+    """
+    names: list[str] = []
+    for n in layer_names:
+        n = str(n or "").strip()
+        if n and n not in names:
+            names.append(n)
+    if not names:
+        return []
+    try:
+        text = cfg_path.read_text(encoding="utf-8")
+    except Exception:
+        return []
+    lines = text.splitlines()
+    header_idx = None
+    header_indent = 0
+    inline = ""
+    for i, line in enumerate(lines):
+        m = re.match(r"^(\s*)custom_quantize_layers\s*:\s*(.*)$", line)
+        if m:
+            header_idx = i
+            header_indent = len(m.group(1))
+            inline = m.group(2).strip()
+            break
+    added: list[str] = []
+    if header_idx is None:
+        insert_at = len(lines)
+        base_indent = 0
+        for i, line in enumerate(lines):
+            m = re.match(r"^(\s*)quantize_parameters\s*:", line)
+            if m:
+                insert_at = i
+                base_indent = len(m.group(1))
+                break
+        block = [f"{' ' * base_indent}custom_quantize_layers:"]
+        for n in names:
+            block.append(f"{' ' * (base_indent + 2)}{json.dumps(n, ensure_ascii=False)}: float16")
+            added.append(n)
+        lines[insert_at:insert_at] = block
+    else:
+        if inline:
+            # 行内写法（如 {}）改为块格式后再追加
+            lines[header_idx] = f"{' ' * header_indent}custom_quantize_layers:"
+        existing_keys: set[str] = set()
+        j = header_idx + 1
+        while j < len(lines):
+            line = lines[j]
+            if line.strip() and not line.startswith(" " * (header_indent + 1)):
+                break
+            m = re.match(r"^\s*(?:['\"]?)([^'\":]+?)(?:['\"]?)\s*:\s*\S+", line)
+            if m:
+                existing_keys.add(m.group(1).strip())
+            j += 1
+        insert_lines: list[str] = []
+        for n in names:
+            if n in existing_keys:
+                continue
+            insert_lines.append(f"{' ' * (header_indent + 2)}{json.dumps(n, ensure_ascii=False)}: float16")
+            added.append(n)
+        if insert_lines:
+            lines[header_idx + 1:header_idx + 1] = insert_lines
+    if added:
+        cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return added
+
+
+def _yolo_max_conf(outs: Any, kind: str) -> float:
+    """从 YOLO det/pdet 输出中取类别置信度最大值（自动兼容 (C,N) / (N,C) 布局）。"""
+    import math
+
+    import numpy as np
+
+    if not outs:
+        return 0.0
+    try:
+        arr = np.asarray(outs[0] if isinstance(outs, (list, tuple)) else outs, dtype=np.float32)
+    except Exception:
+        return 0.0
+    while arr.ndim > 2:
+        arr = arr[0]
+    if arr.ndim != 2 or arr.size == 0:
+        return 0.0
+    if arr.shape[0] < arr.shape[1]:
+        mat = arr.T
+        ch = arr.shape[0]
+    else:
+        mat = arr
+        ch = arr.shape[1]
+    if kind == "pdet":
+        # YOLO-pose：4 bbox + nc 类别 + 8 关键点（4 点 × 2 坐标），当前 pdet 为 2 类
+        nc = 2 if ch >= 14 else max(1, ch - 4)
+        nc = min(nc, max(1, ch - 4))
+    else:
+        nc = max(1, ch - 4)
+    scores = mat[:, 4:4 + nc]
+    if scores.size == 0:
+        return 0.0
+    try:
+        v = float(np.nanmax(scores))
+    except Exception:
+        return 0.0
+    return v if math.isfinite(v) else 0.0
+
+
+def _normalize_check_image(img, kind: str, imgsz: int):
+    import cv2
+
+    if img is None:
+        return None
+    if kind == "rec":
+        try:
+            from . import label_rules as rules
+
+            return cv2.resize(img, (rules.INPUT_W, rules.INPUT_H))
+        except Exception:
+            return cv2.resize(img, (168, 48))
+    if img.shape[0] != imgsz or img.shape[1] != imgsz:
+        return _letterbox(img, imgsz)
+    return img
+
+
+def _selftest_images(kind: str, imgsz: int, calib_txt: str,
+                     max_calib: int = 3, max_samples: int = 20) -> list[tuple[str, Any]]:
+    """收集用于 PC 仿真自检的测试图：优先校准图，再补云端样本原图（寻找有车辆/车牌的图）。"""
+    import cv2
+
+    out: list[tuple[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(path: Path, label: str) -> None:
+        key = str(path)
+        if key in seen or not path.is_file():
+            return
+        seen.add(key)
+        try:
+            img = cv2.imread(str(path))
+        except Exception:
+            img = None
+        if img is None:
+            return
+        norm = _normalize_check_image(img, kind, imgsz)
+        if norm is not None:
+            out.append((label, norm))
+
+    if calib_txt:
+        try:
+            for line in Path(calib_txt).read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                _add(Path(line), Path(line).name)
+                if len(out) >= max_calib:
+                    break
+        except Exception:
+            pass
+    try:
+        from . import label_store as store
+
+        rows = list(store.list_samples(kind=kind, limit=max_samples))
+        if len(rows) < 3:
+            rows += list(store.list_samples(limit=max_samples))
+        added = 0
+        for row in rows:
+            image = str(row.get("image") or "").strip()
+            if not image:
+                continue
+            _add(store.SAMPLES_DIR / image, f"sample:{image}")
+            added += 1
+            if added >= max_samples or len(out) >= max_calib + max_samples:
+                break
+    except Exception:
+        pass
+    return out
+
+
+def _onnx_reference(onnx_path: Path, candidates: list[tuple[str, Any]], kind: str
+                    ) -> tuple[int | None, float, list[Any] | None]:
+    """用 ONNX 参考模型给候选图打分，选出参考置信度最高的测试图。"""
+    try:
+        import cv2
+        import numpy as np
+        import onnxruntime as ort
+    except Exception:
+        return None, 0.0, None
+    try:
+        sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+        in_name = sess.get_inputs()[0].name
+    except Exception:
+        return None, 0.0, None
+    best_idx: int | None = None
+    best_conf = 0.0
+    best_outs: list[Any] | None = None
+    for idx, (_label, bgr) in enumerate(candidates):
+        try:
+            if kind == "rec":
+                x = (bgr.astype(np.float32) / 255.0 - 0.588) / 0.193
+                x = np.ascontiguousarray(x.transpose(2, 0, 1)[None])
+            else:
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                x = np.ascontiguousarray((rgb.astype(np.float32) / 255.0).transpose(2, 0, 1)[None])
+            outs = sess.run(None, {in_name: x})
+        except Exception:
+            continue
+        if kind == "rec":
+            return idx, 1.0, outs
+        conf = _yolo_max_conf(outs, kind)
+        if best_idx is None or conf > best_conf:
+            best_idx, best_conf, best_outs = idx, conf, outs
+            if conf >= 0.85:
+                # 已找到高置信度车辆/车牌测试图，无需继续扫描
+                break
+    return best_idx, best_conf, best_outs
+
+
+def _selftest_rknn(rknn_obj: Any, kind: str, imgsz: int, calib_txt: str,
+                   onnx_out: Path) -> tuple[bool, str]:
+    """PC 仿真器推理自检：确认 INT8 模型仍有正常置信度，避免“能转换但恒 0 框”。"""
+    try:
+        import cv2
+        import numpy as np
+    except Exception as exc:
+        return False, f"自检依赖缺失：{exc}"
+    candidates = _selftest_images(kind, imgsz, calib_txt)
+    if not candidates:
+        return False, "没有可用于自检的校准图/样本图"
+    ref_idx, ref_conf, ref_outs = _onnx_reference(onnx_out, candidates, kind)
+    if kind == "rec":
+        use_idx = ref_idx if ref_idx is not None and 0 <= ref_idx < len(candidates) else 0
+        test_items = [(use_idx, candidates[use_idx])]
+    elif ref_idx is not None and 0 <= ref_idx < len(candidates):
+        test_items = [(ref_idx, candidates[ref_idx])]
+    else:
+        test_items = list(enumerate(candidates[:3]))
+    best_int8 = 0.0
+    best_label = ""
+    best_outs: list[Any] | None = None
+    try:
+        if rknn_obj.init_runtime() != 0:
+            return False, "PC 仿真器 init_runtime 失败"
+        for _idx, (label, bgr) in test_items:
+            if kind == "rec":
+                arr = np.ascontiguousarray(bgr[None])
+            else:
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                arr = np.ascontiguousarray(rgb[None])
+            outs = rknn_obj.inference(inputs=[arr], data_format=["nhwc"])
+            if not outs:
+                continue
+            if kind == "rec":
+                best_outs = list(outs)
+                best_label = label
+                break
+            conf = _yolo_max_conf(outs, kind)
+            if conf > best_int8 or best_outs is None:
+                best_int8 = conf
+                best_label = label
+                best_outs = list(outs)
+    except Exception as exc:
+        return False, f"PC 仿真器推理失败：{exc}"
+    if kind == "rec":
+        if not best_outs or len(best_outs) < 2:
+            return False, f"rec 自检输出数量异常（{0 if not best_outs else len(best_outs)}）"
+        try:
+            arrs = [np.asarray(o, dtype=np.float32) for o in best_outs]
+            for a in arrs:
+                if not np.all(np.isfinite(a)) or float(np.max(np.abs(a))) < 1e-4:
+                    return False, "rec 自检输出全为 0 或包含非有限值"
+            if ref_outs and len(ref_outs) == len(arrs):
+                cos_vals: list[float] = []
+                for a, b in zip(arrs, ref_outs):
+                    af = a.reshape(-1).astype(np.float64)
+                    bf = np.asarray(b, dtype=np.float64).reshape(-1)
+                    if af.size != bf.size:
+                        continue
+                    na, nb = float(np.linalg.norm(af)), float(np.linalg.norm(bf))
+                    if na > 1e-8 and nb > 1e-8:
+                        cos_vals.append(float(np.dot(af, bf) / (na * nb)))
+                if cos_vals and min(cos_vals) < 0.5:
+                    return False, f"rec 输出与 ONNX 参考差异过大（cos={min(cos_vals):.3f}）"
+            return True, f"rec 自检通过（{best_label}）"
+        except Exception as exc:
+            return False, f"rec 自检解析失败：{exc}"
+    if ref_idx is not None and ref_outs is not None:
+        if ref_conf < 0.2:
+            return False, f"未找到高置信度测试图（参考最高 {ref_conf:.3f}，图 {candidates[ref_idx][0]}）"
+        threshold = max(0.25, ref_conf * 0.6)
+        ok = best_int8 >= threshold
+        msg = f"测试图 {best_label} 参考置信度 {ref_conf:.3f} / INT8 仿真置信度 {best_int8:.3f}"
+    else:
+        ok = best_int8 >= 0.20
+        msg = f"测试图 {best_label} INT8 仿真最高置信度 {best_int8:.3f}（无 ONNX 参考）"
+    return ok, msg
+
+
+def _rknn_config(rknn_obj: Any, platform: str, prep: dict) -> None:
+    rc = rknn_obj.config(
+        mean_values=[prep["mean"]],
+        std_values=[prep["std"]],
+        target_platform=platform,
+        # rknn-toolkit2 2.3.2 的 fuse_mul_into_sdpa 融合规则对含 SDPA 注意力
+        # 模块的模型（如 YOLOv11）有 bug，构建时报
+        # TypeError: only 0-dimensional arrays can be converted to Python scalars，
+        # 官方提示通过 disable_rules 禁用该规则
+        disable_rules=["fuse_mul_into_sdpa"],
+    )
+    if rc != 0:
+        raise RuntimeError("配置 RKNN 参数失败")
+
+
+def _export_rknn_model(rknn_obj: Any, out: Path) -> None:
+    """导出 RKNN 并兼容 toolkit 不同版本的输出路径行为。"""
+    out_dir = out.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    existing_rknn = {p for p in out_dir.rglob("*.rknn")} if out_dir.exists() else set()
+    alt_dir = out.parent / (out.name[:-5] if out.name.lower().endswith(".rknn") else out.name)
+    alt_dir.mkdir(parents=True, exist_ok=True)
+    if rknn_obj.export_rknn(str(out)) != 0:
+        raise RuntimeError("导出 RKNN 模型失败")
+    new_rknn = sorted(
+        (p for p in out_dir.rglob("*.rknn") if p not in existing_rknn and p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+    )
+    fresh = [p for p in new_rknn if p != out]
+    if fresh:
+        if out.exists():
+            if out.is_dir():
+                shutil.rmtree(out, ignore_errors=True)
+            else:
+                out.unlink(missing_ok=True)
+        fresh[-1].replace(out)
+    elif not (out.exists() and out.is_file()):
+        candidates = sorted(
+            (p for p in out_dir.rglob("*.rknn") if p != out and p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+        )
+        if candidates:
+            if out.exists():
+                if out.is_dir():
+                    shutil.rmtree(out, ignore_errors=True)
+                else:
+                    out.unlink(missing_ok=True)
+            candidates[-1].replace(out)
+    alt_dir = out.parent / (out.name[:-5] if out.name.lower().endswith(".rknn") else out.name)
+    if alt_dir.exists() and alt_dir.is_dir():
+        shutil.rmtree(alt_dir, ignore_errors=True)
+
+
+def _build_rknn_fp16(RKNN, out: Path, onnx_out: Path, platform: str, prep: dict) -> None:
+    rknn_obj = RKNN(verbose=False)
+    try:
+        _rknn_config(rknn_obj, platform, prep)
+        if rknn_obj.load_onnx(model=str(onnx_out)) != 0:
+            raise RuntimeError("加载 ONNX 模型失败")
+        if rknn_obj.build(do_quantization=False) != 0:
+            raise RuntimeError("构建 FP16 RKNN 模型失败")
+        _export_rknn_model(rknn_obj, out)
+    finally:
+        try:
+            rknn_obj.release()
+        except Exception:
+            pass
+
+
+def _build_rknn_int8_hybrid(RKNN, out: Path, onnx_out: Path, platform: str, prep: dict,
+                            calib_txt: str, kind: str, imgsz: int, state: Any,
+                            work_dir: Path) -> tuple[bool, str]:
+    """INT8 混合量化：显式将输出层保持 float16，并用 PC 仿真器自检；失败则自动回退尝试。"""
+    out = Path(out)
+    onnx_out = Path(onnx_out).resolve()
+    calib_txt = str(Path(calib_txt).resolve())
+    hybrid_err = ""
+    skip_auto = False
+    # 方案一：hybrid_quantization_step1 → 修改 custom_quantize_layers → step2
+    try:
+        state.update(state="running", message="正在进行混合量化 step1（生成量化配置）…", progress=48)
+        shutil.rmtree(work_dir, ignore_errors=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        old_cwd = os.getcwd()
+        rknn1 = RKNN(verbose=False)
+        try:
+            os.chdir(work_dir)
+            _rknn_config(rknn1, platform, prep)
+            if rknn1.load_onnx(model=str(onnx_out)) != 0:
+                raise RuntimeError("加载 ONNX 模型失败")
+            ret = _with_legacy_numpy_promotion(
+                lambda: rknn1.hybrid_quantization_step1(dataset=calib_txt, proposal=False)
+            )
+            if ret != 0:
+                raise RuntimeError(f"hybrid_quantization_step1 失败（{ret}）")
+        finally:
+            os.chdir(old_cwd)
+            try:
+                rknn1.release()
+            except Exception:
+                pass
+        cfg_candidates = sorted(work_dir.rglob("*.quantization.cfg"), key=lambda p: p.stat().st_mtime)
+        if not cfg_candidates:
+            cfg_candidates = sorted(onnx_out.parent.glob("*.quantization.cfg"), key=lambda p: p.stat().st_mtime)
+        if not cfg_candidates:
+            raise RuntimeError("未找到 hybrid_quantization_step1 生成的 .quantization.cfg")
+        cfg = cfg_candidates[-1]
+        base = cfg.name[: -len(".quantization.cfg")] if cfg.name.endswith(".quantization.cfg") else cfg.stem
+        model_input = cfg.parent / f"{base}.model"
+        data_input = cfg.parent / f"{base}.data"
+        if not model_input.is_file() or not data_input.is_file():
+            raise RuntimeError("未找到混合量化生成的 .model/.data 文件")
+        out_names = _onnx_output_names(onnx_out) or (["chars", "color"] if kind == "rec" else ["output0"])
+        injected = _inject_custom_quantize_float16(cfg, out_names)
+        if not injected:
+            raise RuntimeError(f"未能把输出层写入 custom_quantize_layers（{out_names}）")
+        print(f"[hybrid] 输出层保持 float16：{', '.join(injected)}", flush=True)
+        state.update(state="running", message=f"混合量化输出层保持 float16：{', '.join(injected)}", progress=58)
+        rknn2 = RKNN(verbose=False)
+        try:
+            ret = _with_legacy_numpy_promotion(
+                lambda: rknn2.hybrid_quantization_step2(
+                    model_input=str(model_input),
+                    data_input=str(data_input),
+                    model_quantization_cfg=str(cfg),
+                )
+            )
+            if ret != 0:
+                raise RuntimeError(f"hybrid_quantization_step2 失败（{ret}）")
+            _export_rknn_model(rknn2, out)
+            state.update(state="running", message="正在进行 INT8 模型 PC 仿真器自检…", progress=82)
+            ok, msg = _selftest_rknn(rknn2, kind, imgsz, calib_txt, onnx_out)
+        finally:
+            try:
+                rknn2.release()
+            except Exception:
+                pass
+        if ok:
+            print(f"[INT8 自检通过] {msg}", flush=True)
+            return True, msg
+        print(f"[INT8 自检未通过] {msg}", flush=True)
+        if any(tag in msg for tag in ("仿真器", "没有可用", "依赖", "未找到高置信度测试图")):
+            skip_auto = True
+            raise RuntimeError(msg)
+        raise RuntimeError(f"自检未通过：{msg}")
+    except Exception as exc:
+        hybrid_err = str(exc)
+        print(f"[hybrid] 显式混合量化失败：{hybrid_err}", flush=True)
+        try:
+            out.unlink(missing_ok=True)
+        except Exception:
+            pass
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+    if skip_auto:
+        return False, hybrid_err
+    # 方案二：toolkit 自带 auto_hybrid（兼容不同版本；同样必须通过自检）
+    try:
+        state.update(
+            state="running",
+            message=f"显式混合量化失败（{hybrid_err}），尝试 auto_hybrid 并自检…",
+            progress=50,
+        )
+        rknn3 = RKNN(verbose=False)
+        try:
+            _rknn_config(rknn3, platform, prep)
+            if rknn3.load_onnx(model=str(onnx_out)) != 0:
+                raise RuntimeError("加载 ONNX 模型失败")
+            ret = _with_legacy_numpy_promotion(
+                lambda: rknn3.build(do_quantization=True, dataset=calib_txt, auto_hybrid=True)
+            )
+            if ret != 0:
+                raise RuntimeError(f"auto_hybrid 构建失败（{ret}）")
+            _export_rknn_model(rknn3, out)
+            state.update(state="running", message="正在进行 INT8 模型 PC 仿真器自检…", progress=82)
+            ok, msg = _selftest_rknn(rknn3, kind, imgsz, calib_txt, onnx_out)
+        finally:
+            try:
+                rknn3.release()
+            except Exception:
+                pass
+        if ok:
+            print(f"[INT8 自检通过/auto_hybrid] {msg}", flush=True)
+            return True, f"{msg}（auto_hybrid）"
+        print(f"[INT8 自检未通过/auto_hybrid] {msg}", flush=True)
+        return False, f"显式混合量化失败：{hybrid_err}；auto_hybrid 自检未通过：{msg}"
+    except Exception as exc:
+        print(f"[hybrid] auto_hybrid 失败：{exc}", flush=True)
+        try:
+            out.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False, f"显式混合量化失败：{hybrid_err}；auto_hybrid 失败：{exc}"
+
+
 class WorkerState:
     """state 文件读写（临时文件 + rename 原子写，避免读到半截内容）。
 
@@ -581,121 +1113,68 @@ def main() -> int:
                     kind, source_version, imgsz,
                     str(config.get("calibrate") or ""), base_dir, out_name, state,
                 )
-            # 输出文件名在确定实际量化类型（int8/fp16）后再生成，确保两种量化产物互不覆盖
+            if calib_txt:
+                cpath = Path(calib_txt)
+                if not cpath.is_absolute():
+                    cpath = (base_dir / cpath).resolve()
+                calib_txt = str(cpath)
+            onnx_out = Path(onnx_out).resolve()
+            do_quant = bool(quant_req == "int8" and calib_txt)
+            if quant_req == "int8" and not calib_txt:
+                state.update(state="running", message="没有可用校准集，自动回退为 FP16 构建…", progress=40)
             out: Path
-            rknn = RKNN(verbose=False)
+            state.update(
+                state="running",
+                message=("正在构建 RKNN 模型（INT8 混合精度 + PC 仿真自检，首次构建可能需要数分钟）…"
+                         if do_quant else "正在构建 RKNN 模型（FP16，首次构建可能需要数分钟，请耐心等待）…"),
+                progress=45,
+            )
+            # 构建期间用后台线程平滑推进进度（45 → 80），让用户直观看到仍在进行。
+            # 注意：pump 与主线程并发写 state 文件存在竞态（可能覆盖 completed），
+            # 故主线程用 done 事件通知 pump 立即退出，确保 completed 为最后一次写入。
+            done = threading.Event()
+
+            def _progress_pump() -> None:
+                p = 45
+                while p < 80 and not done.is_set() and not stop_event["stop"]:
+                    if done.wait(5):  # 主线程已完成，立即退出不再写 state
+                        return
+                    p += 1
+                    state.update(progress=p)
+
+            pump = threading.Thread(target=_progress_pump, daemon=True)
+            pump.start()
             try:
-                rknn.config(
-                    mean_values=[prep["mean"]],
-                    std_values=[prep["std"]],
-                    target_platform=platform,
-                    # rknn-toolkit2 2.3.2 的 fuse_mul_into_sdpa 融合规则对含 SDPA 注意力
-                    # 模块的模型（如 YOLOv11）有 bug，构建时报
-                    # TypeError: only 0-dimensional arrays can be converted to Python scalars，
-                    # 官方提示通过 disable_rules 禁用该规则
-                    disable_rules=["fuse_mul_into_sdpa"],
-                )
-                if rknn.load_onnx(model=str(onnx_out)) != 0:
-                    raise RuntimeError("加载 ONNX 模型失败")
-                # 构建 IR 图在 CPU 上进行，首次构建可能需要数分钟，先更新状态避免用户误以为卡死
-                do_quant = bool(quant_req == "int8" and calib_txt)
-                if quant_req == "int8" and not calib_txt:
-                    state.update(state="running", message="没有可用校准集，自动回退为 FP16 构建…", progress=40)
-                state.update(
-                    state="running",
-                    message=("正在构建 RKNN 模型（INT8 量化，首次构建可能需要数分钟，请耐心等待）…"
-                             if do_quant else "正在构建 RKNN 模型（FP16，首次构建可能需要数分钟，请耐心等待）…"),
-                    progress=45,
-                )
-                # 构建期间用后台线程平滑推进进度（45 → 80），让用户直观看到仍在进行。
-                # 注意：pump 与主线程并发写 state 文件存在竞态（可能覆盖 completed），
-                # 故主线程用 done 事件通知 pump 立即退出，确保 completed 为最后一次写入。
-                done = threading.Event()
-
-                def _progress_pump() -> None:
-                    p = 45
-                    while p < 80 and not done.is_set() and not stop_event["stop"]:
-                        if done.wait(5):  # 主线程已完成，立即退出不再写 state
-                            return
-                        p += 1
-                        state.update(progress=p)
-
-                pump = threading.Thread(target=_progress_pump, daemon=True)
-                pump.start()
-                try:
-                    try:
-                        if do_quant:
-                            # 输出层混合精度：det/pdet 的 output0 把 bbox 坐标和类别置信度混在同一张量，
-                            # 整层共用 int8 scale 会把 0~1 的置信度全部舍入成 0（导致 0 检出）。
-                            # auto_hybrid=True 让 rknn-toolkit2 自动把量化误差敏感的层保留为浮点。
-                            rc = rknn.build(do_quantization=True, dataset=calib_txt, auto_hybrid=True)
-                        else:
-                            rc = rknn.build(do_quantization=False)
-                    except Exception as quant_exc:
-                        if do_quant:
-                            state.update(state="running", message=f"INT8 量化构建失败（{quant_exc}），回退 FP16 重试…", progress=42)
-                            do_quant = False
-                            rc = rknn.build(do_quantization=False)
-                        else:
-                            raise
-                    if rc != 0:
-                        raise RuntimeError("构建 RKNN 模型失败")
-                    actual_quant = "int8" if do_quant else "fp16"
-                    out = out_dir / f"{out_name}_{actual_quant}.rknn"
-                    state.update(state="running", message="正在导出 RKNN 文件…", progress=85)
-                    # rknn-toolkit2 不同版本导出行为差异很大：有的把输出路径当目录写入
-                    # <名称>/best.rknn，有的写成 <名称>_best.rknn 单文件。先记录导出前已有的
-                    # .rknn 产物，导出后若目标文件未生成，则把「新产生」的产物归位到目标文件。
-                    existing_rknn = {p for p in out_dir.rglob("*.rknn")} if out_dir.exists() else set()
-                    # 部分版本会把输出路径当目录写入 <名称>/best.rknn，预创建该目录避免 FileNotFoundError
-                    alt_dir = out.parent / (out.name[:-5] if out.name.lower().endswith(".rknn") else out.name)
-                    alt_dir.mkdir(parents=True, exist_ok=True)
-                    if rknn.export_rknn(str(out)) != 0:
-                        raise RuntimeError("导出 RKNN 模型失败")
-                    new_rknn = sorted(
-                        (p for p in out_dir.rglob("*.rknn") if p not in existing_rknn and p.is_file()),
-                        key=lambda p: p.stat().st_mtime,
+                if do_quant:
+                    out = out_dir / f"{out_name}_int8.rknn"
+                    ok, msg = _build_rknn_int8_hybrid(
+                        RKNN, out, onnx_out, platform, prep, calib_txt, kind, imgsz,
+                        state, out_dir / f".hybrid_{out_name}",
                     )
-                    fresh = [p for p in new_rknn if p != out]
-                    if fresh:
-                        # 工具没有直接写到目标文件（写成了 <名称>/best.rknn 或 <名称>_best.rknn）：
-                        # 把新产生的产物归位到目标位置（覆盖旧的同名文件）
-                        if out.exists():
-                            if out.is_dir():
-                                shutil.rmtree(out, ignore_errors=True)
-                            else:
-                                out.unlink(missing_ok=True)
-                        fresh[-1].replace(out)
-                    elif not (out.exists() and out.is_file()):
-                        # 快照未识别到新产物（工具命名异常）：兜底取输出目录下最新的 .rknn
-                        candidates = sorted(
-                            (p for p in out_dir.rglob("*.rknn") if p != out and p.is_file()),
-                            key=lambda p: p.stat().st_mtime,
+                    if ok:
+                        actual_quant = "int8"
+                        state.update(
+                            state="running",
+                            message=f"INT8 混合量化通过自检：{msg}",
+                            progress=85,
+                            selftest=msg,
                         )
-                        if candidates:
-                            if out.exists():
-                                if out.is_dir():
-                                    shutil.rmtree(out, ignore_errors=True)
-                                else:
-                                    out.unlink(missing_ok=True)
-                            candidates[-1].replace(out)
-                    # 清理 rknn-toolkit2 把输出路径当目录时创建的 <名称>/ 目录
-                    alt_dir = out.parent / (out.name[:-5] if out.name.lower().endswith(".rknn") else out.name)
-                    if alt_dir.exists() and alt_dir.is_dir():
-                        shutil.rmtree(alt_dir, ignore_errors=True)
-                    state.update(progress=95)
-                finally:
-                    done.set()
-            except AttributeError as exc:
-                if "onnx" in str(exc):
-                    # onnx 1.19+ 移除了顶层 mapping 属性，rknn-toolkit2 旧代码依赖它
-                    raise RuntimeError(
-                        "onnx 版本与 rknn-toolkit2 不兼容（onnx 1.19+ 移除了 mapping），"
-                        "请执行：python -m pip install \"onnx>=1.16.1,<1.19.0\""
-                    ) from exc
-                raise
+                    else:
+                        state.update(
+                            state="running",
+                            message=f"INT8 量化/自检未通过（{msg}），自动回退 FP16…",
+                            progress=82,
+                            selftest=msg,
+                        )
+                        do_quant = False
+                if not do_quant:
+                    out = out_dir / f"{out_name}_fp16.rknn"
+                    state.update(state="running", message="正在构建 FP16 RKNN 模型…", progress=85)
+                    _build_rknn_fp16(RKNN, out, onnx_out, platform, prep)
+                    actual_quant = "fp16"
+                state.update(progress=95)
             finally:
-                rknn.release()
+                done.set()
             out_path = out
             meta_path = _write_meta(kind, imgsz, out_path, src_path)
 

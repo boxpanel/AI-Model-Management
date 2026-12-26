@@ -18,8 +18,9 @@
 
 可选：
     --republish-int8  删除旧 INT8 记录后用新版代码重新转换 det/pdet 的 INT8
-                      （auto_hybrid=True 输出层混合精度；构建失败会自动回退 fp16，
-                      不会登记 int8）
+                      （hybrid 量化显式把 output0/chars/color 输出层保留 float16，
+                      并用 PC 仿真器推理自检；自检未通过/构建失败会自动回退 fp16，
+                      不会登记无效 int8）
     --dry-run         只打印计划，不改数据库、不转换
     --platform        目标平台，默认 rk3568
     --timeout         单个转换任务等待超时秒数，默认 1800
@@ -105,7 +106,9 @@ def _convert(converter: ConvertManager, kind: str, version: str, src: Path,
             print(f"    [{state}] {msg}")
             last_msg = msg
         if state == "completed":
-            print(f"  转换完成：output={st.get('output')} quant={st.get('quant')} local_job={jid}")
+            selftest = str(st.get("selftest") or "").strip()
+            extra = f" selftest={selftest}" if selftest else ""
+            print(f"  转换完成：output={st.get('output')} quant={st.get('quant')}{extra} local_job={jid}")
             return True, st
         if state in ("error", "stopped"):
             print(f"  转换失败：{msg}")
@@ -244,15 +247,15 @@ def repair(platform: str, republish_int8: bool, timeout: float, dry_run: bool) -
             elif not dry_run:
                 print("  [错误] fp16 产物仍不可用")
 
-        # 可选：重新发布 det/pdet int8（新版 auto_hybrid 混合精度）
+        # 可选：重新发布 det/pdet int8（显式 hybrid 输出层 float16 + PC 仿真器自检）
         if republish_int8 and kind in INT8_DROP_KINDS:
-            print("  重新转换 INT8（输出层混合精度 auto_hybrid）…")
+            print("  重新转换 INT8（输出层 float16 混合精度 + 自检）…")
             new_int8 = _ensure_artifact(converter, kind, active, platform, "int8", timeout, dry_run)
-            if new_int8:
+            if new_int8 and new_int8.get("quant") == "int8":
                 ok, reason = _file_ok(new_int8)
                 print(f"  新 int8：{_artifact_label(new_int8)} {reason}")
             elif not dry_run:
-                print("  未登记 int8（转换回退 fp16 或失败）；quant=int8 请求会回退到 fp16")
+                print("  未登记 int8（自检未通过或转换失败，已回退 fp16）；quant=int8 请求会回退到 fp16")
 
     if dry_run:
         print("\n试运行结束（未修改数据库/未转换）。去掉 --dry-run 后执行实际修复。")
