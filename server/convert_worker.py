@@ -220,8 +220,26 @@ def _prepare_calib(kind: str, source_version: str, imgsz: int,
     return str(txt)
 
 
-def _build_meta(kind: str, imgsz: int) -> dict:
-    """生成与产物配套的 meta（det/pdet 类别必须与训练类别一致）。"""
+def _source_class_names(src_path: Path | None, kind: str) -> list[str]:
+    """从源权重（.pt/.onnx）读取真实类别名，避免基础 COCO 80 类权重被写成 9 类训练标签。"""
+    if not src_path or kind == "rec":
+        return []
+    try:
+        from ultralytics import YOLO
+
+        model = YOLO(str(src_path))
+        names = getattr(model, "names", None)
+        if isinstance(names, dict):
+            return [str(names[k]) for k in sorted(names, key=lambda x: int(x))]
+        if isinstance(names, (list, tuple)):
+            return [str(x) for x in names]
+    except Exception:
+        pass
+    return []
+
+
+def _build_meta(kind: str, imgsz: int, names: list[str] | None = None) -> dict:
+    """生成与产物配套的 meta（det/pdet 类别以源权重真实类别为准，取不到时回退类别表）。"""
     if kind == "rec":
         try:
             from . import label_rules as rules
@@ -235,29 +253,30 @@ def _build_meta(kind: str, imgsz: int) -> dict:
             }
         except Exception:
             return {"input": [1, 3, 48, 168], "mean": 0.588, "std": 0.193, "chars": 78, "colors": 5}
-    names: list[str] = []
-    try:
-        from . import label_store as store
+    cls_names: list[str] = [str(n) for n in (names or [])]
+    if not cls_names:
+        try:
+            from . import label_store as store
 
-        names = [c["name"] for c in store.list_det_classes(kind)]
-    except Exception:
-        names = []
-    if not names:
+            cls_names = [c["name"] for c in store.list_det_classes(kind)]
+        except Exception:
+            cls_names = []
+    if not cls_names:
         try:
             from . import label_rules as rules
 
-            names = list(rules.PLATE_DET_CLASSES if kind == "pdet" else rules.DET_CLASSES)
+            cls_names = list(rules.PLATE_DET_CLASSES if kind == "pdet" else rules.DET_CLASSES)
         except Exception:
-            names = []
+            cls_names = []
     return {
         "imgsz": int(imgsz),
-        "num_classes": len(names),
-        "names": {str(i): n for i, n in enumerate(names)},
+        "num_classes": len(cls_names),
+        "names": {str(i): n for i, n in enumerate(cls_names)},
     }
 
 
-def _write_meta(kind: str, imgsz: int, out_path: Path) -> Path:
-    meta = _build_meta(kind, imgsz)
+def _write_meta(kind: str, imgsz: int, out_path: Path, src_path: Path | None = None) -> Path:
+    meta = _build_meta(kind, imgsz, _source_class_names(src_path, kind))
     meta_path = out_path.with_suffix(".meta.json")
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     return meta_path
@@ -667,7 +686,7 @@ def main() -> int:
             finally:
                 rknn.release()
             out_path = out
-            meta_path = _write_meta(kind, imgsz, out_path)
+            meta_path = _write_meta(kind, imgsz, out_path, src_path)
 
         elif fmt == "onnx":
             imgsz = int(config.get("imgsz", 640) or 640)
@@ -716,7 +735,7 @@ def main() -> int:
                     shutil.move(str(exported), str(onnx_target))
                 out_path = onnx_target
             state.update(progress=95)
-            meta_path = _write_meta(kind, imgsz, out_path)
+            meta_path = _write_meta(kind, imgsz, out_path, src_path)
 
         else:
             # NCNN 首次导出需下载 pnnx 工具链、OpenVINO 转换耗时，过程无反馈容易误以为卡死。
