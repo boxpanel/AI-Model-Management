@@ -50,13 +50,13 @@ YOLO 训练管理平台（AI Model Management）：基于 Web 的可视化 YOLO 
 
 要求：**Linux（Ubuntu/Debian 或 CentOS/RHEL）**，Python 3.10-3.12，root/sudo 权限。
 
-在服务器上执行**一条命令**即可完成下载源码 + 安装全部依赖 + 启动服务：
+在服务器上执行**一条命令**即可完成下载源码 + 安装全部依赖 + 启动服务（`install.sh` 结束时会自动启动服务，无需再额外执行 `./start.sh`）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/boxpanel/AI-Model-Management/main/install.sh | bash && ./start.sh
+curl -fsSL https://raw.githubusercontent.com/boxpanel/AI-Model-Management/main/install.sh | bash
 ```
 
-该命令自动处理：首次安装会克隆仓库到 `~/AI-Model-Management`；若目录已存在则自动 `git pull` 更新（**不会因目录已存在而报错**）。安装内容：
+该命令自动处理：首次安装会克隆仓库到 `~/AI-Model-Management`；若目录已存在则自动 `git pull` 更新（**不会因目录已存在而报错**；若本地有已跟踪文件修改阻塞 pull，会自动 `git stash` 暂存后重试）。安装内容：
 - **Miniconda**（系统无 conda 时自动安装）
 - **训练 Conda 环境** YOLOv11 / YOLOv8 / YOLOv5 / YOLO26（各 Python 3.11，自动安装全部训练依赖与 rknn-toolkit2）—— 训练/转换子进程按模型版本使用对应 Conda 环境；「云端管理」的标注训练固定使用 YOLO26 环境
 - **Web 服务依赖**安装到项目内 `venv/`（兼容 Ubuntu 24.04 的 PEP 668 限制）
@@ -70,7 +70,13 @@ curl -fsSL https://raw.githubusercontent.com/boxpanel/AI-Model-Management/main/i
 手动方式（已在服务器上克隆过仓库）：
 
 ```bash
-cd AI-Model-Management && git pull && bash install.sh && ./start.sh
+cd ~/AI-Model-Management && git pull --ff-only && bash install.sh
+```
+
+如只想在仓库目录手动启动/重启服务：
+
+```bash
+cd ~/AI-Model-Management && ./start.sh
 ```
 
 `install.sh` 会自动完成：
@@ -86,8 +92,9 @@ cd AI-Model-Management && git pull && bash install.sh && ./start.sh
 ## ▶️ 启动服务
 
 ```bash
-bash install.sh && ./start.sh          # 安装并启动（生产模式）
-./start.sh --dev                       # 开发模式（热重载）
+bash install.sh                        # 安装并自动启动（生产模式）
+./start.sh --dev                       # 仓库目录内手动开发模式（热重载）
+visionlab                              # 任意目录启动（install 创建的全局命令）
 ```
 
 安装过程会询问服务端口（默认 `80`）、管理员账号与密码；安装完成后自动启动服务，浏览器访问 `http://<服务器IP>:80` 即可使用（端口 `80` 需以 root 运行）。生产模式下训练不受热重载影响。

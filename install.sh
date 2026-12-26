@@ -27,7 +27,19 @@ if [ ! -f "$SCRIPT_DIR/requirements.txt" ]; then
   REPO_DIR="${VISIONLAB_DIR:-$HOME/AI-Model-Management}"
   if [ -d "$REPO_DIR/.git" ]; then
     echo "[引导] 检测到已存在的仓库 $REPO_DIR，正在拉取最新代码…"
-    git -C "$REPO_DIR" pull --ff-only
+    if ! git -C "$REPO_DIR" pull --ff-only; then
+      # 仓库中存在已跟踪文件的本地修改（如之前手动改过 index.html）时，git pull 会中止。
+      # 自动 stash 暂存本地修改后重试，避免安装流程直接中断（可用 git stash list 找回）。
+      echo "[引导] 检测到本地修改阻塞更新，正在自动暂存后重试…"
+      STASH_MSG="auto-install-stash-$(date +%Y%m%d-%H%M%S)"
+      git -C "$REPO_DIR" stash push -m "$STASH_MSG" >/dev/null 2>&1 || true
+      if git -C "$REPO_DIR" pull --ff-only; then
+        echo "[引导] 已暂存本地修改（git stash list 可查看），代码已更新。"
+      else
+        echo "[引导][警告] 自动更新失败（可能有未跟踪文件冲突），继续使用当前代码。"
+        echo "  可手动处理：cd $REPO_DIR && git status && git pull --ff-only"
+      fi
+    fi
   else
     # 引导克隆依赖 git：缺失时自动安装（root 直接装，非 root 尝试 sudo）
     if ! command -v git &>/dev/null; then
