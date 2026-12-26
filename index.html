@@ -75,8 +75,6 @@
     .lb-card { border:1px solid var(--line); border-radius:12px; background:#fff; padding:12px; display:flex; flex-direction:column; gap:9px; }
     .lb-thumb { position:relative; }
     .lb-thumb img { width:100%; height:120px; object-fit:contain; background:#f4f6fb; border-radius:8px; display:block; }
-    .lb-enh { position:absolute; right:6px; top:6px; padding:3px 9px; font-size:11px; border:1px solid #d9e0ec; border-radius:6px; background:rgba(255,255,255,.94); color:#43516a; cursor:pointer; }
-    .lb-enh:disabled { opacity:.6; cursor:default; }
     .lb-det-wrap { position:relative; width:100%; user-select:none; }
     .lb-det-wrap img { width:100%; height:auto; display:block; border-radius:8px; cursor:crosshair; background:#f4f6fb; }
     .lb-det-overlay { position:absolute; inset:0; pointer-events:none; }
@@ -186,7 +184,6 @@
             <div><label for="lb-kind">样本类型</label><select id="lb-kind"><option value="rec">车牌识别（rec）</option><option value="det">目标检测（det）</option><option value="pdet">车牌检测（pdet）</option></select></div>
             <div><label for="lb-device">设备筛选</label><select id="lb-device"><option value="">全部设备</option></select></div>
             <div><label for="lb-country">国家</label><select id="lb-country"></select></div>
-            <div><label for="lb-enh">超分模型</label><select id="lb-enh"><option value="fast">快速（轻量 x4v3）</option><option value="strong">强力（x4plus）</option></select></div>
           </div>
           <div class="lb-chips" id="lb-counts"></div>
           <div class="lb-grid" id="lb-sample-grid"></div>
@@ -2103,7 +2100,6 @@
       return `<div class="lb-card">
         <div class="lb-thumb" id="lbthumb-${s.id}">
           <img src="${esc(lbAuth(`${s.image_url}?t=${s.id}`))}" alt="车牌样本" loading="lazy">
-          <button class="lb-enh" type="button" onclick="lbToggleEnhance(${s.id}, this)">修复清晰</button>
         </div>
         <div class="lb-meta">
           <div class="lb-meta-row"><span>#${s.id}</span><span class="lb-tag ${s.status}">${LB_STATUS_TEXT[s.status] || s.status}</span><span>预测：<b>${esc(s.pred_text || '-')}</b></span><span>置信：<b>${Number(s.pred_conf || 0).toFixed(2)}</b></span></div>
@@ -2130,7 +2126,6 @@
         <div class="lb-det-wrap" id="lbwrap-${s.id}">
           <img src="${esc(lbAuth(`${s.image_url}?t=${s.id}`))}" alt="${isPdet ? '车牌检测样本' : '检测样本'}" draggable="false" onmousedown="lbDetDown(event, ${s.id})">
           <div class="lb-det-overlay" id="lbov-${s.id}"></div>
-          <button class="lb-enh" type="button" onmousedown="event.stopPropagation()" onclick="lbToggleEnhance(${s.id}, this)">修复清晰</button>
         </div>
         <div class="lb-meta">
           <div class="lb-meta-row"><span>#${s.id}</span><span class="lb-tag ${s.status}">${LB_STATUS_TEXT[s.status] || s.status}</span><span>弱检出：<b>${weak}</b></span>${isPdet ? '' : `<span>正式框：<b>${accepted}</b></span>`}</div>
@@ -2390,39 +2385,6 @@
       });
     };
 
-    window.lbToggleEnhance = async function (id, btn) {
-      const box = btn.closest('.lb-thumb, .lb-det-wrap');
-      const img = box ? box.querySelector('img') : null;
-      if (!img) return;
-      if (img.dataset.enhanced === '1') {
-        img.src = img.dataset.orig || lbAuth(`${LB_API}/samples/${id}/image`);
-        img.dataset.enhanced = '0';
-        btn.textContent = '修复清晰';
-        return;
-      }
-      if (!img.dataset.orig) img.dataset.orig = img.src;
-      btn.disabled = true;
-      btn.textContent = '修复中...';
-      const model = lbEl('lb-enh').value || 'fast';
-      const url = lbAuth(`${LB_API}/samples/${id}/image/enhanced?model=${encodeURIComponent(model)}&t=${Date.now()}`);
-      try {
-        await new Promise((resolve, reject) => {
-          const probe = new Image();
-          probe.onload = resolve;
-          probe.onerror = () => reject(new Error('修复失败，请稍后重试'));
-          probe.src = url;
-        });
-        img.src = url;
-        img.dataset.enhanced = '1';
-        btn.textContent = '看原图';
-      } catch (err) {
-        btn.textContent = '修复清晰';
-        showToast(err.message || '修复失败');
-      } finally {
-        btn.disabled = false;
-      }
-    };
-
     async function loadLbCountries() {
       let items = [{ code: 'CN', name: '中国' }];
       let def = 'CN';
@@ -2595,17 +2557,21 @@
         const rows = [];
         (ddata.items || []).forEach((d) => {
           const cloud = cloudByKind[d.kind] || null;
+          const exp = d.expected || null;
           const mmItem = mismatchMap[`${d.device_id}|${d.kind}`] || null;
           let tag;
           if (!cloud) tag = '<span class="lb-tag">云端未登记</span>';
           else if (mmItem) tag = `<span class="lb-tag pending" title="${esc('应得：' + mmItem.cloud_version + ' ' + (mmItem.cloud_format || '') + ' ' + (mmItem.cloud_platform || '') + ' ' + (mmItem.cloud_sha || ''))}">不一致</span>`;
-          else if (d.sha256) tag = '<span class="lb-tag labeled">一致</span>';
-          else tag = '<span class="lb-tag">未上报</span>';
+          else if (!d.sha256) tag = '<span class="lb-tag">未上报</span>';
+          else if (exp) tag = '<span class="lb-tag labeled">一致</span>';
+          else tag = '<span class="lb-tag">无匹配产物</span>';
           const plat = d.platform || d.device_platform || '-';
           const fmtBackend = [d.format, d.backend].filter(Boolean).join(' / ') || '-';
-          const cloudText = mmItem
-            ? `${mmItem.cloud_version}（${mmItem.cloud_format || ''} ${mmItem.cloud_platform || ''} ${(mmItem.cloud_sha || '').slice(0, 12)}）`
-            : (cloud ? `${cloud.version}（${(cloud.sha256 || '').slice(0, 12)}）` : '-');
+          const cloudText = exp
+            ? `${exp.version}（${(exp.sha256 || '').slice(0, 12)}）`
+            : (mmItem
+              ? `${mmItem.cloud_version}（${mmItem.cloud_format || ''} ${mmItem.cloud_platform || ''} ${(mmItem.cloud_sha || '').slice(0, 12)}）`
+              : (cloud ? `${cloud.version}（${(cloud.sha256 || '').slice(0, 12)}）` : '-'));
           rows.push(`<tr>
             <td>${esc(d.device_id)}</td>
             <td style="font-size:12px">${esc(plat)}</td>
@@ -2828,16 +2794,6 @@
         loadLbSamples();
       });
       lbEl('lb-device').addEventListener('change', () => loadLbSamples());
-      lbEl('lb-enh').addEventListener('change', () => {
-        try { localStorage.setItem('lbEnhModel', lbEl('lb-enh').value); } catch (_) {}
-        document.querySelectorAll("#lb-sample-grid img[data-enhanced='1']").forEach((img) => {
-          img.src = img.dataset.orig || img.src;
-          img.dataset.enhanced = '0';
-          const box = img.closest('.lb-thumb, .lb-det-wrap');
-          const btn = box && box.querySelector('.lb-enh');
-          if (btn) btn.textContent = '修复清晰';
-        });
-      });
       lbEl('lb-loadmore-btn').addEventListener('click', () => loadLbSamples(false));
       lbEl('lb-refresh-btn').addEventListener('click', () => {
         if (lbState.tab === 'train') loadLbTrain(); else { loadLbDevices(); loadLbSamples(); }
@@ -2870,10 +2826,6 @@
       });
       lbEl('lb-tr-kind').addEventListener('change', onLbTrainKindChange);
       lbEl('lb-train-btn').addEventListener('click', startLbTrain);
-      try {
-        const saved = localStorage.getItem('lbEnhModel');
-        if (saved === 'fast' || saved === 'strong') lbEl('lb-enh').value = saved;
-      } catch (_) {}
     })();
   </script>
 </body>

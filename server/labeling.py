@@ -16,17 +16,15 @@ import threading
 import time
 from pathlib import Path
 
-import cv2
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import label_rules as rules, label_sr as sr, label_store as store
+from . import label_rules as rules, label_store as store
 
 log = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-ENHANCED_DIR = store.DATA_DIR / "enhanced"
 CLOUD_TOKEN = os.getenv("CLOUD_TOKEN", "").strip()
 THREADS = int(os.getenv("CLOUD_THREADS", "64"))
 _latest_cache: dict[tuple, tuple[float, dict]] = {}
@@ -399,12 +397,14 @@ async def report_device_model(request: Request) -> dict:
             format=entry["format"],
         )
     items = await run_in_threadpool(store.list_device_models, device_id)
+    store.annotate_device_models(items)
     return {"ok": True, "items": items}
 
 
 @router.get("/devices/models")
 def list_device_models(device_id: str | None = None) -> dict:
-    return {"items": store.list_device_models(device_id or None)}
+    items = store.list_device_models(device_id or None)
+    return {"items": store.annotate_device_models(items)}
 
 
 @router.get("/countries")
@@ -422,53 +422,6 @@ def sample_image(sid: int) -> FileResponse:
     if not path.exists():
         raise HTTPException(status_code=404, detail="image missing")
     return FileResponse(str(path), media_type="image/jpeg")
-
-
-@router.get("/samples/{sid}/image/enhanced")
-async def sample_image_enhanced(sid: int, model: str = "fast") -> FileResponse:
-    m = "strong" if model == "strong" else "fast"
-    sample = await run_in_threadpool(store.get_sample, sid)
-    if not sample:
-        raise HTTPException(status_code=404, detail="sample not found")
-    src = store.sample_image_path(sample)
-    if not src.exists():
-        raise HTTPException(status_code=404, detail="image missing")
-    cache = _enhanced_path(sample, m)
-    if not cache.exists():
-        try:
-            await run_in_threadpool(_enhance_file, src, cache, m)
-        except FileNotFoundError:
-            raise HTTPException(status_code=404, detail="image unreadable")
-        except RuntimeError as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
-    return FileResponse(str(cache), media_type="image/jpeg")
-
-
-def _enhanced_path(sample: dict, model: str = "fast") -> Path:
-    stem = Path(sample["image"]).stem
-    name = f"{stem}.jpg" if model == "fast" else f"{stem}.{model}.jpg"
-    return ENHANCED_DIR / name
-
-
-_enh_lock = threading.Lock()
-
-
-def _enhance_file(src: Path, cache: Path, model: str = "fast") -> None:
-    with _enh_lock:
-        if cache.exists():
-            return
-        img = cv2.imread(str(src))
-        if img is None:
-            raise FileNotFoundError(str(src))
-        up = sr.upscale(img, model=model)
-        if up is None:
-            raise RuntimeError("超分模型不可用")
-        ENHANCED_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = cache.with_name(f"{cache.stem}.{threading.get_ident()}.tmp.jpg")
-        ok = cv2.imwrite(str(tmp), up, [cv2.IMWRITE_JPEG_QUALITY, 92])
-        if not ok:
-            raise RuntimeError("修复结果写入失败")
-        os.replace(tmp, cache)
 
 
 @router.post("/samples/{sid}/label")
@@ -526,15 +479,8 @@ def restore_sample(sid: int, request: Request) -> dict:
 @router.delete("/samples/{sid}")
 def delete_sample(sid: int, request: Request) -> dict:
     _check_token(request)
-    sample = store.get_sample(sid)
     if not store.delete_sample(sid):
         raise HTTPException(status_code=404, detail="sample not found")
-    if sample:
-        for m in sr.MODELS:
-            try:
-                _enhanced_path(sample, m).unlink(missing_ok=True)
-            except OSError:
-                pass
     return {"ok": True}
 
 
@@ -888,6 +834,25 @@ def latest_model(request: Request, kind: str = "rec", platform: str = "", format
             )
         except Exception as exc:
             log.warning("记录缺失模型请求失败: %s", exc)
+        # 按需自动转换：客户端要 onnx/rknn 但云端还没有匹配产物时，后台自动转换并登记
+        if not legacy and fmt_req in ("onnx", "rknn"):
+            try:
+                from . import label_auto_convert
+
+                auto_imgsz = rules.INPUT_H if kind == "rec" else 640
+                if kind in store.CLASS_KINDS:
+                    active_auto = store.latest_model(kind)
+                    if active_auto:
+                        try:
+                            auto_imgsz = int((active_auto.get("metrics") or {}).get("imgsz") or 640)
+                        except (TypeError, ValueError):
+                            auto_imgsz = 640
+                label_auto_convert.maybe_auto_convert(
+                    kind=kind, fmt=fmt_req, platform=plat_req, quant=quant_req,
+                    imgsz=auto_imgsz,
+                )
+            except Exception as exc:
+                log.warning("触发自动转换失败: %s", exc)
     return JSONResponse(payload)
 
 

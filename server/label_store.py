@@ -871,7 +871,10 @@ def find_artifact(source_version: str, kind: str, format: str, platform: str = "
     items = [_row_artifact(r) for r in rows]
     if quant is not None and str(quant).strip():
         q_want = str(quant).strip().lower()
-        items = [a for a in items if (a.get("quant") or "") == q_want]
+        exact = [a for a in items if (a.get("quant") or "").strip().lower() == q_want]
+        # 量化只作为优先项：请求的量化不存在时回退到其他可用量化，避免客户端一直拿不到模型
+        if exact:
+            items = exact
     if not items:
         return None
     compat = set(PLATFORM_COMPAT.get(plat, ())) if plat else set()
@@ -1050,13 +1053,63 @@ def _device_model_format(item: dict) -> str:
     return ""
 
 
-def device_model_mismatch() -> list[dict]:
-    """列出设备上报的模型 sha256 与云端「该设备应得产物」不一致的项。
+def expected_device_model(item: dict, active: dict[str, dict],
+                          dev_info: dict[str, dict]) -> dict | None:
+    """计算某条设备模型上报在云端「应得」的模型（版本 / sha256 / 格式 / 平台）。
 
     - 设备带 platform/format 时按 (kind, platform, format) 找匹配产物，避免 RKNN 设备
       与全局 .pt 源权重比较而误报；
     - 旧客户端（无 format/platform）仍按同类型激活源权重比较；
-    - 云端没有活跃源版本、或找不到匹配产物、或任一 sha256 为空时跳过该项。
+    - 云端没有活跃源版本或找不到匹配产物时返回 None。
+    """
+    src = active.get(item["kind"])
+    if not src:
+        return None
+    info = dev_info.get(item["device_id"]) or {}
+    fmt = _device_model_format(item)
+    plat = (item.get("platform") or info.get("platform") or "").strip().lower()
+    if fmt in PT_FORMATS or fmt == "":
+        # 源权重格式：仅当平台为通用/桌面（空、generic、any、x86_64、arm64）时才应比对 .pt
+        if plat in ("", "generic", "any", "x86_64", "amd64", "arm64", "aarch64"):
+            return {
+                "version": src["version"],
+                "sha256": src.get("sha256") or "",
+                "format": (Path(str(src.get("path") or "")).suffix.lower().lstrip(".") or "pt"),
+                "platform": plat or "generic",
+                "quant": "",
+            }
+        return None
+    art = find_artifact(src["version"], item["kind"], fmt, platform=plat)
+    if not art or not art.get("sha256"):
+        return None
+    payload = artifact_to_model_payload(art)
+    return {
+        "version": payload.get("version") or art["source_version"],
+        "sha256": art["sha256"],
+        "format": art["format"],
+        "platform": art["platform"],
+        "quant": art.get("quant") or "",
+        "artifact_id": art["id"],
+    }
+
+
+def annotate_device_models(items: list[dict]) -> list[dict]:
+    """给设备模型记录附加 expected（云端应得产物），供页面直接展示比对结果。"""
+    active: dict[str, dict] = {}
+    for kind in ("det", "pdet", "rec"):
+        model = latest_model(kind)
+        if model:
+            active[kind] = model
+    dev_info = list_devices_info()
+    for item in items:
+        item["expected"] = expected_device_model(item, active, dev_info)
+    return items
+
+
+def device_model_mismatch() -> list[dict]:
+    """列出设备上报的模型 sha256 与云端「该设备应得产物」不一致的项。
+
+    云端没有活跃源版本、或找不到匹配产物、或任一 sha256 为空时跳过该项。
     """
     active: dict[str, dict] = {}
     for kind in ("det", "pdet", "rec"):
@@ -1066,44 +1119,19 @@ def device_model_mismatch() -> list[dict]:
     dev_info = list_devices_info()
     out: list[dict] = []
     for item in list_device_models():
-        src = active.get(item["kind"])
-        if not src or not item["sha256"]:
+        if not item["sha256"]:
+            continue
+        cloud = expected_device_model(item, active, dev_info)
+        if not cloud or item["sha256"] == cloud["sha256"]:
             continue
         info = dev_info.get(item["device_id"]) or {}
-        fmt = _device_model_format(item)
-        plat = (item.get("platform") or info.get("platform") or "").strip().lower()
-        cloud: dict | None = None
-        if fmt in PT_FORMATS or fmt == "":
-            # 源权重格式：仅当平台为通用/桌面（空、generic、any、x86_64、arm64）时才应对比 .pt
-            if plat in ("", "generic", "any", "x86_64", "amd64", "arm64", "aarch64"):
-                cloud = {
-                    "version": src["version"],
-                    "sha256": src["sha256"],
-                    "format": (Path(src["path"]).suffix.lower().lstrip(".") or "pt"),
-                    "platform": "generic",
-                }
-        else:
-            art = find_artifact(src["version"], item["kind"], fmt, platform=plat)
-            if art and art.get("sha256"):
-                cloud = {
-                    "version": art["source_version"],
-                    "sha256": art["sha256"],
-                    "format": art["format"],
-                    "platform": art["platform"],
-                    "quant": art.get("quant") or "",
-                    "artifact_id": art["id"],
-                }
-        if not cloud:
-            continue
-        if item["sha256"] == cloud["sha256"]:
-            continue
         out.append({
             "device_id": item["device_id"],
             "kind": item["kind"],
             "device_sha": item["sha256"],
             "device_model": item["model_name"],
-            "device_platform": plat,
-            "device_format": fmt,
+            "device_platform": (item.get("platform") or info.get("platform") or "").strip().lower(),
+            "device_format": _device_model_format(item),
             "cloud_sha": cloud["sha256"],
             "cloud_version": cloud["version"],
             "cloud_format": cloud.get("format") or "",

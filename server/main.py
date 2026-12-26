@@ -391,7 +391,7 @@ def _is_device_path(path: str, method: str) -> bool:
 
 def _is_image_path(path: str, method: str) -> bool:
     """样本图片：<img> 标签无法携带 Authorization 头，改用 ?token= 校验。"""
-    return method == "GET" and path.startswith("/api/label/samples/") and path.endswith(("/image", "/image/enhanced"))
+    return method == "GET" and path.startswith("/api/label/samples/") and path.endswith("/image")
 
 
 @app.middleware("http")
