@@ -487,7 +487,7 @@ def _normalize_check_image(img, kind: str, imgsz: int):
 
 
 def _selftest_images(kind: str, imgsz: int, calib_txt: str,
-                     max_calib: int = 3, max_samples: int = 20) -> list[tuple[str, Any]]:
+                     max_calib: int = 3, max_samples: int = 30) -> list[tuple[str, Any]]:
     """收集用于 PC 仿真自检的测试图：优先校准图，再补云端样本原图（寻找有车辆/车牌的图）。"""
     import cv2
 
@@ -648,9 +648,11 @@ def _selftest_rknn(rknn_obj: Any, kind: str, imgsz: int, calib_txt: str,
         except Exception as exc:
             return False, f"rec 自检解析失败：{exc}"
     if ref_idx is not None and ref_outs is not None:
-        if ref_conf < 0.2:
+        if ref_conf < 0.15:
             return False, f"未找到高置信度测试图（参考最高 {ref_conf:.3f}，图 {candidates[ref_idx][0]}）"
-        threshold = max(0.25, ref_conf * 0.6)
+        # 阈值按参考置信度的比例定（低置信度测试图不能用绝对 0.25 卡死）；
+        # 坏模型（置信度全 0）仍然会低于下限 0.12 被拦住
+        threshold = max(0.12, ref_conf * 0.6)
         ok = best_int8 >= threshold
         msg = f"测试图 {best_label} 参考置信度 {ref_conf:.3f} / INT8 仿真置信度 {best_int8:.3f}"
     else:

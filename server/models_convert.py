@@ -30,12 +30,35 @@ class ConvertManager:
     def _state_path(self, job_id: str) -> Path:
         return self.converted_dir / f"{job_id}.json"
 
-    def _resolve_python(self) -> str:
-        """转换子进程优先使用 Conda 训练环境（云端管理模型为 YOLO26，其次 YOLOv11）；未找到时回退当前解释器。"""
+    @staticmethod
+    def _family_hint(req: Any) -> str:
+        """按源模型文件名/版本猜模型家族，决定用哪个 conda 环境导出与转换。
+
+        不同家族环境里的 ultralytics/rknn-toolkit2 版本不同：例如 yolo11 的 ONNX 用
+        RKNN 2.5.0 构建会触发 conv 融合 bug（IndexError），必须用 YOLOv11 环境（2.3.2）。
+        """
+        for text in (str(getattr(req, "source_version", "") or ""),
+                     str(getattr(req, "path", "") or "")):
+            low = text.lower()
+            for family, keys in (("YOLO26", ("yolo26", "yolov26")),
+                                 ("YOLOv11", ("yolo11", "yolov11")),
+                                 ("YOLOv8", ("yolov8", "yolo8")),
+                                 ("YOLOv5", ("yolov5", "yolo5"))):
+                if any(k in low for k in keys):
+                    return family
+        return ""
+
+    def _resolve_python(self, req: Any = None) -> str:
+        """转换子进程优先使用与源模型家族匹配的 Conda 环境；未找到时回退当前解释器。"""
         try:
             from .conda_env import get_conda_python, resolve_env_for_model
 
-            for model_version in ("YOLO26", "YOLOv11"):
+            order: list[str] = []
+            hint = self._family_hint(req) if req is not None else ""
+            for model_version in (hint, "YOLO26", "YOLOv11"):
+                if model_version and model_version not in order:
+                    order.append(model_version)
+            for model_version in order:
                 env_name = resolve_env_for_model(model_version)
                 if env_name:
                     python_exe = get_conda_python(env_name)
@@ -59,7 +82,7 @@ class ConvertManager:
         try:
             proc = subprocess.Popen(
                 [
-                    self._resolve_python(),
+                    self._resolve_python(req),
                     "-m",
                     "server.convert_worker",
                     "--config",
