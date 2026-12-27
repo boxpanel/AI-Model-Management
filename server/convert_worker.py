@@ -321,25 +321,64 @@ def _onnx_output_names(onnx_path: Path) -> list[str]:
         return []
 
 
+def _cfg_layer_names(lines: list[str]) -> set[str]:
+    """从 quantization.cfg 的 quantize_parameters 段提取层/张量名（用于校验注入的名字存在）。"""
+    keys: set[str] = set()
+    in_section = False
+    section_indent = 0
+    child_indent: int | None = None
+    for line in lines:
+        if not line.strip():
+            continue
+        if not in_section:
+            m = re.match(r"^(\s*)quantize_parameters\s*:\s*$", line)
+            if m:
+                in_section = True
+                section_indent = len(m.group(1))
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= section_indent:
+            break
+        m = re.match(r"^\s*(?:['\"]?)(.+?)(?:['\"]?)\s*:\s*$", line)
+        if not m:
+            continue
+        if child_indent is None:
+            child_indent = indent
+        if indent == child_indent:
+            keys.add(m.group(1).strip())
+    return keys
+
+
 def _inject_custom_quantize_float16(cfg_path: Path, layer_names: list[str]) -> list[str]:
     """把指定输出张量写入 hybrid 量化配置的 custom_quantize_layers，保持 float16。
 
     rknn-toolkit2 2.x 生成的 *.quantization.cfg 使用顶层 custom_quantize_layers 字典：
         custom_quantize_layers:
           output0: float16
+
+    YOLO 检测输出在 RKNN 里会多出一个 "-rs" 量化节点（实际做 Concat/量化的层）：
+    bbox（可达数百）与置信度（0~1）拼在同一个输出张量里，若只把 output0 设为
+    float16，合并后的 "-rs" 层仍按 bbox 数值范围做 int8 量化（scale≈1.8），
+    置信度会被全部量化成 0。两个名字都要固定为 float16（仅注入 cfg 里存在的层）。
     """
-    names: list[str] = []
-    for n in layer_names:
-        n = str(n or "").strip()
-        if n and n not in names:
-            names.append(n)
-    if not names:
-        return []
     try:
         text = cfg_path.read_text(encoding="utf-8")
     except Exception:
         return []
     lines = text.splitlines()
+    existing_layers = _cfg_layer_names(lines)
+    names: list[str] = []
+    for n in layer_names:
+        n = str(n or "").strip()
+        if not n:
+            continue
+        for cand in (n, f"{n}-rs"):
+            if existing_layers and cand not in existing_layers:
+                continue
+            if cand not in names:
+                names.append(cand)
+    if not names:
+        return []
     header_idx = None
     header_indent = 0
     inline = ""
