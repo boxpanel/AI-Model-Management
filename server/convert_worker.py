@@ -1188,9 +1188,13 @@ def main() -> int:
             try:
                 if do_quant:
                     out = out_dir / f"{out_name}_int8.rknn"
+                    # 混合量化中间目录按进程隔离：同一模型并发发起两次转换时，
+                    # 若共用 .hybrid_{out_name}，后启动的任务会删除前一个任务的
+                    # 工作目录（step1 内部 os.getcwd() 抛 FileNotFoundError）并互相覆盖产物
+                    hybrid_dir = out_dir / f".hybrid_{out_name}_{os.getpid()}"
                     ok, msg = _build_rknn_int8_hybrid(
                         RKNN, out, onnx_out, platform, prep, calib_txt, kind, imgsz,
-                        state, out_dir / f".hybrid_{out_name}",
+                        state, hybrid_dir,
                     )
                     if ok:
                         actual_quant = "int8"
