@@ -3,11 +3,16 @@
 
 当 `/api/label/models/latest` 因缺少匹配产物返回 null 时，自动把当前激活源版本
 后台转换为客户端需要的格式（onnx / rknn）并登记为 model_artifacts，无需人工点转换。
+若已有其它量化产物兜底返回（例如客户端明确要 int8，但只有 fp16），也会在后台自动
+转换目标量化产物；转换完成后客户端下次轮询即可切换到请求的量化版本。
 
 - 后台单线程串行执行，避免多个 RKNN 转换同时占满 CPU；
 - 同一目标（源版本+类型+格式+平台+量化）去重，避免客户端轮询重复入队；
 - 转换失败后有冷却时间（默认 300 秒）再允许重试（客户端继续轮询会自动再次触发）；
+- 请求的量化实际回退成其它量化（如 int8 自检未通过回退 fp16）时，进入较长冷却
+  （默认 21600 秒），避免反复空转重转；
 - 环境变量：LABEL_AUTO_CONVERT=0 可关闭；LABEL_AUTO_CONVERT_COOLDOWN 调整冷却秒数；
+  LABEL_AUTO_CONVERT_FALLBACK_COOLDOWN 调整量化回退冷却（默认 21600 秒）；
   LABEL_AUTO_CONVERT_TIMEOUT 控制单个任务等待超时（默认 1800 秒）。
 """
 from __future__ import annotations
@@ -30,6 +35,7 @@ _pending: set[tuple] = set()
 _items: dict[tuple, dict] = {}
 _active: dict[tuple, dict] = {}
 _failed_at: dict[tuple, float] = {}
+_fallback_until: dict[tuple, float] = {}
 _last_error: dict[tuple, str] = {}
 _last_result: dict[tuple, dict] = {}
 _lock = threading.Lock()
@@ -46,6 +52,13 @@ def _cooldown_sec() -> float:
         return max(10.0, float(os.getenv("LABEL_AUTO_CONVERT_COOLDOWN", "300")))
     except ValueError:
         return 300.0
+
+
+def _fallback_cooldown_sec() -> float:
+    try:
+        return max(_cooldown_sec(), float(os.getenv("LABEL_AUTO_CONVERT_FALLBACK_COOLDOWN", "21600")))
+    except ValueError:
+        return 21600.0
 
 
 def _job_timeout_sec() -> float:
@@ -107,6 +120,7 @@ def _worker_main() -> None:
                 finished_at = time.time()
                 if ok:
                     _failed_at.pop(key, None)
+                    _fallback_until.pop(key, None)
                     _last_error.pop(key, None)
                     _last_result[key] = {
                         "target": target,
@@ -120,10 +134,13 @@ def _worker_main() -> None:
                     msg = err or str(result.get("message") or "转换失败")
                     _failed_at[key] = finished_at
                     _last_error[key] = msg
+                    if result.get("quant_fallback"):
+                        _fallback_until[key] = finished_at + _fallback_cooldown_sec()
                     _last_result[key] = {
                         "target": target,
                         "ok": False,
                         "error": msg,
+                        "quant": str(result.get("quant") or ""),
                         "finished_at": finished_at,
                     }
                 if len(_last_result) > 32:
@@ -143,11 +160,15 @@ def _run_one(converter, item: dict, key: tuple | None = None) -> tuple[bool, dic
     plat = item["platform"]
     quant = item["quant"]
     target = _target(kind, fmt, plat, quant)
-    # 已存在满足本次请求的量化产物（可能是其他并发任务刚生成的）则直接跳过
-    if store.find_artifact(version, kind, fmt, platform=plat, quant=quant or None) is not None:
-        if key is not None:
-            _update_active(key, state="completed", message="产物已存在，跳过转换", progress=100.0)
-        return True, {"skipped": True, "quant": quant}
+    # 已存在满足本次请求的量化产物（可能是其他并发任务刚生成的）则直接跳过；
+    # 若 find_artifact 只是回退到其它量化（如请求 int8 但只有 fp16），仍需继续转换。
+    existing = store.find_artifact(version, kind, fmt, platform=plat, quant=quant or None)
+    if existing is not None:
+        existing_q = str(existing.get("quant") or "").strip().lower()
+        if not quant or existing_q == quant:
+            if key is not None:
+                _update_active(key, state="completed", message="产物已存在，跳过转换", progress=100.0)
+            return True, {"skipped": True, "quant": existing_q or quant}
     source = item.get("source") or ""
     if not source or not Path(source).is_file():
         msg = f"源权重不存在：{source}"
@@ -198,6 +219,13 @@ def _run_one(converter, item: dict, key: tuple | None = None) -> tuple[bool, dic
                     progress=st.get("progress"),
                 )
         if state == "completed":
+            actual_q = str(st.get("quant") or "").strip().lower()
+            if quant and actual_q and actual_q != quant:
+                msg = f"请求量化 {quant} 未生成（实际产物 {actual_q}，可能自检未通过已回退）"
+                if key is not None:
+                    _update_active(key, state="error", message=msg, progress=st.get("progress"))
+                log.warning("自动转换量化未达成：%s（job=%s）: %s", target, jid, msg)
+                return False, {"message": msg, "quant_fallback": True, "quant": actual_q}
             log.info("自动转换完成：%s -> %s（job=%s）", target, st.get("output"), jid)
             return True, st
         if state in ("error", "stopped"):
@@ -250,9 +278,13 @@ def maybe_auto_convert(kind: str, fmt: str, platform: str = "", quant: str = "",
             quant = "fp16"
     else:
         quant = ""
-    # 只要已有该平台/格式且满足请求量化的产物（或已排队）就不再重复转换
-    if store.find_artifact(version, kind, fmt, platform=plat, quant=quant or None) is not None:
-        return None
+    # 已有完全匹配的产物则无需转换；若只是 find_artifact 回退到其它量化（如请求 int8 只有 fp16），
+    # 仍需继续排队转换目标量化产物。
+    existing = store.find_artifact(version, kind, fmt, platform=plat, quant=quant or None)
+    if existing is not None:
+        existing_q = str(existing.get("quant") or "").strip().lower()
+        if not quant or existing_q == quant:
+            return None
     try:
         resolved_imgsz = int(imgsz or (active.get("metrics") or {}).get("imgsz") or 640)
     except (TypeError, ValueError):
@@ -273,6 +305,9 @@ def maybe_auto_convert(kind: str, fmt: str, platform: str = "", quant: str = "",
     with _lock:
         if key in _pending:
             already = True
+        elif now < _fallback_until.get(key, 0.0):
+            # 之前请求的量化自检未通过并回退成其它量化，较长冷却期内不再重复转换
+            return None
         else:
             last = _failed_at.get(key)
             if last and now - last < _cooldown_sec():
@@ -318,11 +353,15 @@ def status() -> dict:
         failed = []
         for key, ts in _failed_at.items():
             item = _items.get(key) or {}
+            retry_in = max(0.0, _cooldown_sec() - (now - ts))
+            fb_until = _fallback_until.get(key) or 0.0
+            if fb_until > now:
+                retry_in = max(retry_in, fb_until - now)
             failed.append({
                 "target": item.get("target") or "/".join(str(x) for x in key[:4]),
                 "error": _last_error.get(key) or "",
                 "failed_at": ts,
-                "retry_in": max(0.0, _cooldown_sec() - (now - ts)),
+                "retry_in": retry_in,
             })
         recent = []
         for key, res in _last_result.items():

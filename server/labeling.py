@@ -736,6 +736,29 @@ def _latest_cache_set(key: tuple, payload: dict) -> None:
         _latest_cache[key] = (time.time(), payload)  # type: ignore[index]
 
 
+def _trigger_auto_convert(kind: str, fmt_req: str, plat_req: str, quant_req: str) -> None:
+    """按客户端需求触发后台自动转换（onnx/rknn）。"""
+    if fmt_req not in ("onnx", "rknn"):
+        return
+    try:
+        from . import label_auto_convert
+
+        auto_imgsz = rules.INPUT_H if kind == "rec" else 640
+        if kind in store.CLASS_KINDS:
+            active_auto = store.latest_model(kind)
+            if active_auto:
+                try:
+                    auto_imgsz = int((active_auto.get("metrics") or {}).get("imgsz") or 640)
+                except (TypeError, ValueError):
+                    auto_imgsz = 640
+        label_auto_convert.maybe_auto_convert(
+            kind=kind, fmt=fmt_req, platform=plat_req, quant=quant_req,
+            imgsz=auto_imgsz,
+        )
+    except Exception as exc:
+        log.warning("触发自动转换失败: %s", exc)
+
+
 @router.get("/models")
 def list_models(kind: str | None = None) -> dict:
     items = store.list_models(kind=kind or None)
@@ -781,6 +804,7 @@ def latest_model(request: Request, kind: str = "rec", platform: str = "", format
 
     model_payload: dict | None = None
     reason = ""
+    need_quant_convert = ""
     if legacy:
         model = store.latest_model(kind=kind)
         model_payload = model
@@ -804,6 +828,14 @@ def latest_model(request: Request, kind: str = "rec", platform: str = "", format
                 platform=plat_req, quant=quant_req or None,
             )
             if art:
+                art_quant = str(art.get("quant") or "").strip().lower()
+                if quant_req and art_quant != quant_req:
+                    # 找不到请求的量化产物，先返回其它量化产物兜底，同时后台自动转换目标量化
+                    need_quant_convert = quant_req
+                    reason = (
+                        f"缺少 {plat_req or 'generic'} 平台的 {fmt_req} 产物"
+                        f"（量化 {quant_req}，当前回退 {art_quant or '未知'}，源版本 {active['version']}）"
+                    )
                 meta = _load_artifact_meta(art)
                 if meta is None and kind in store.CLASS_KINDS:
                     try:
@@ -837,24 +869,24 @@ def latest_model(request: Request, kind: str = "rec", platform: str = "", format
         except Exception as exc:
             log.warning("记录缺失模型请求失败: %s", exc)
         # 按需自动转换：客户端要 onnx/rknn 但云端还没有匹配产物时，后台自动转换并登记
-        if not legacy and fmt_req in ("onnx", "rknn"):
-            try:
-                from . import label_auto_convert
-
-                auto_imgsz = rules.INPUT_H if kind == "rec" else 640
-                if kind in store.CLASS_KINDS:
-                    active_auto = store.latest_model(kind)
-                    if active_auto:
-                        try:
-                            auto_imgsz = int((active_auto.get("metrics") or {}).get("imgsz") or 640)
-                        except (TypeError, ValueError):
-                            auto_imgsz = 640
-                label_auto_convert.maybe_auto_convert(
-                    kind=kind, fmt=fmt_req, platform=plat_req, quant=quant_req,
-                    imgsz=auto_imgsz,
-                )
-            except Exception as exc:
-                log.warning("触发自动转换失败: %s", exc)
+        if not legacy:
+            _trigger_auto_convert(kind, fmt_req, plat_req, quant_req)
+    elif need_quant_convert and not legacy:
+        # 已有其它量化产物兜底返回，但客户端明确要的量化不存在：记录需求并后台转换
+        try:
+            store.record_model_request(
+                kind=kind,
+                platform=plat_req,
+                format=fmt_req,
+                backend=backend_req,
+                accelerator=accel_req,
+                device_id=device_id,
+                client_ip=client_ip,
+                reason=reason or f"缺少量化 {need_quant_convert} 产物",
+            )
+        except Exception as exc:
+            log.warning("记录缺失模型请求失败: %s", exc)
+        _trigger_auto_convert(kind, fmt_req, plat_req, need_quant_convert)
     return JSONResponse(payload)
 
 
