@@ -112,6 +112,26 @@ visionlab                              # 任意目录启动（install 创建的�
 
 转换在后台子进程执行，支持取消，产物自动进入模型仓库。
 
+## 🧭 客户端模型按平台路由
+
+云端按客户端上报的平台（`platform`）路由下发模型：
+
+- 模型的 `metrics.platforms` 声明适用平台（如 `["rk3568", "rk3566"]`）；未声明即通用模型；
+- 客户端请求 `/api/label/models/latest?kind=det&platform=rk3568&format=rknn&...` 时：
+  **平台专用激活模型（含同代兼容平台 rk3566/rk3568、rk3588/rk3588s）优先，其次通用激活模型**；
+- 同一类型可同时保留「通用 + 各平台专用」多个激活模型：激活平台专用模型只顶掉同一平台族上已有的专用模型，通用模型保留给其它平台兜底；激活通用模型则独占该类型激活位（清空平台专用激活）。
+
+示例：把 yolo26n 只路由给 RK3568/RK3566（桌面继续用通用 yolo26s），并转换 rk3568 fp16 产物：
+
+```bash
+cd ~/AI-Model-Management
+# 源权重需先放到 models/ 下（models/ 不入库）
+PYTHONPATH=. venv/bin/python -m server.publish_det_model models/yolo26n.pt --platforms rk3568,rk3566 --quant fp16
+# 不传 --platforms 则为旧行为：切换后全局生效
+```
+
+回滚：`PYTHONPATH=. venv/bin/python -c "from server import label_store as s; s.activate_model('det-yolo26s-640.pt')"`（激活通用模型会清空平台专用路由）。
+
 ## 🔧 常见问题
 
 - **GPU 训练**：需先安装 NVIDIA 驱动（`nvidia-smi` 可见），`install.sh` 会检测并提示。

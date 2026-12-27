@@ -3,13 +3,16 @@
 
 用法（在服务器项目根目录执行）：
     PYTHONPATH=. venv/bin/python -m server.publish_det_model models/yolo26n.pt
+    PYTHONPATH=. venv/bin/python -m server.publish_det_model models/yolo26n.pt --platforms rk3568,rk3566
     PYTHONPATH=. venv/bin/python -m server.publish_det_model models/yolo26n.pt --quant both
     PYTHONPATH=. venv/bin/python -m server.publish_det_model models/yolo26n.pt --imgsz 480
     PYTHONPATH=. venv/bin/python -m server.publish_det_model models/yolo26n.pt --no-convert
     PYTHONPATH=. venv/bin/python -m server.publish_det_model models/yolo26n.pt --dry-run
 
 说明：
-- 本项目每个类型只有一个 active 源模型；切换 det 后会全局生效（桌面设备也会拿到新源权重）。
+- 不传 --platforms：登记为通用模型，切换 det 后全局生效（桌面设备也会拿到新源权重）；
+- 传 --platforms rk3568,rk3566：登记为平台专用模型，只路由给这些平台（及同代兼容平台），
+  其它平台继续使用通用激活模型（例如桌面继续拿 yolo26s）。
 - 默认生成/发布 RK3568 的 fp16 RKNN 产物；--quant int8 会走显式 hybrid 输出层 float16 + PC 仿真自检，
   自检未通过会自动回退 fp16 并提示。
 - --no-convert 只登记并激活源模型，不立即转换；客户端请求时会由按需自动转换触发。
@@ -53,6 +56,8 @@ def main() -> int:
     parser.add_argument("--version", default="", help="模型版本名（默认 det-yolo26n-640.pt）")
     parser.add_argument("--imgsz", type=int, default=640, help="输入尺寸，默认 640；可设 480/416 提速")
     parser.add_argument("--platform", default="rk3568", help="RKNN 目标平台，默认 rk3568")
+    parser.add_argument("--platforms", default="",
+                        help="模型适用平台（逗号分隔，如 rk3568,rk3566）：只路由给这些平台；不传=通用模型")
     parser.add_argument("--quant", choices=("fp16", "int8", "both", "none"), default="fp16",
                         help="要转换的量化类型：fp16（默认）/ int8 / both / none")
     parser.add_argument("--timeout", type=float, default=1800.0, help="单个转换任务等待超时秒数")
@@ -80,22 +85,36 @@ def main() -> int:
     version = str(args.version or "").strip() or _default_version(src, imgsz)
     if not Path(version).suffix:
         version += src.suffix.lower()
+    platforms = [
+        p.strip().lower()
+        for p in str(args.platforms or "").replace(" ", ",").split(",")
+        if p.strip()
+    ]
+    bad = [p for p in platforms if p not in store.RKNN_PLATFORMS]
+    if bad:
+        print(f"不支持的适用平台：{', '.join(bad)}（允许：{', '.join(store.RKNN_PLATFORMS)}）")
+        return 1
+    platforms = list(dict.fromkeys(platforms))
     dest = store.MODELS_DIR / version
-    metrics = {"imgsz": imgsz}
+    metrics: dict = {"imgsz": imgsz}
+    if platforms:
+        metrics["platforms"] = platforms
+    route_platform = platforms[0] if platforms else ""
     old_active = None
     if not args.dry_run:
         store.init_db()
         store.MODELS_DIR.mkdir(parents=True, exist_ok=True)
-        old_active = store.latest_model("det")
+        old_active = store.latest_model("det", platform=route_platform)
     else:
         try:
-            old_active = store.latest_model("det")
+            old_active = store.latest_model("det", platform=route_platform)
         except Exception:
             old_active = None
 
     print(f"源模型：{src}")
     print(f"目标版本：{version}")
     print(f"目标路径：{dest}")
+    print(f"适用平台：{','.join(platforms) if platforms else '通用（所有平台）'}")
     print(f"imgsz={imgsz} platform={platform} quant={args.quant} activate={not args.no_activate}")
     if old_active:
         print(f"当前 active det：{old_active.get('version')}（{old_active.get('path')}）")
@@ -111,13 +130,19 @@ def main() -> int:
     sha = _sha256(dest)
     existing = store.get_model(version)
     if existing:
-        print(f"[源模型] 已存在版本 {version}，沿用已有记录（path={existing.get('path')}）")
+        store.update_model_metrics(version, metrics)
+        print(f"[源模型] 已存在版本 {version}，已更新 metrics={metrics}（path={existing.get('path')}）")
     else:
         store.register_model(version, "det", str(dest), metrics, sha, active=False)
         print(f"[源模型] 已登记 {version} sha={sha[:12]}")
     if not args.no_activate:
         store.activate_model(version)
-        print(f"[源模型] 已切换 active det -> {version}")
+        scope = f"平台 {','.join(platforms)}" if platforms else "通用"
+        print(f"[源模型] 已切换 active det（{scope}）-> {version}")
+        if platforms:
+            generic = store.latest_model("det")
+            print(f"[路由] {','.join(platforms)} -> {version}；其它平台沿用通用激活模型："
+                  f"{generic.get('version') if generic else '-'}")
     else:
         print(f"[源模型] 未切换 active det，仍为 {old_active.get('version') if old_active else '-'}")
 
@@ -160,9 +185,10 @@ def main() -> int:
     else:
         print("\n未执行转换（--no-convert 或 --quant none）；客户端请求时会按需自动转换")
 
-    # 最终展示：active det + latest 产物选择结果
-    active_now = store.latest_model("det")
-    print(f"\n当前 active det：{active_now.get('version') if active_now else '-'}")
+    # 最终展示：指定平台路由到的 active det + latest 产物选择结果
+    active_now = store.latest_model("det", platform=route_platform)
+    print(f"\n当前 active det（{','.join(platforms) if platforms else '通用'}）："
+          f"{active_now.get('version') if active_now else '-'}")
     for q in ("fp16", "int8"):
         art = store.find_artifact(version, "det", "rknn", platform=platform, quant=q)
         if art and str(art.get("quant") or "").strip().lower() == q:

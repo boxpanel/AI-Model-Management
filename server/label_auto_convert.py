@@ -257,12 +257,14 @@ def maybe_auto_convert(kind: str, fmt: str, platform: str = "", quant: str = "",
     plat = (platform or "").strip().lower()
     if kind not in ("det", "pdet", "rec") or fmt not in AUTO_FORMATS:
         return None
+    plat_req = plat
     if fmt == "rknn":
         if not plat or plat not in store.RKNN_PLATFORMS:
             return None
     else:
         plat = ""
-    active = store.latest_model(kind)
+    # 源模型按请求平台路由（如 rk3568 的专用检测模型）；产物平台仍按 format 决定（onnx 为 generic）
+    active = store.latest_model(kind, platform=plat_req)
     if not active:
         return None
     source = Path(str(active.get("path") or ""))

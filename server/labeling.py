@@ -745,7 +745,8 @@ def _trigger_auto_convert(kind: str, fmt_req: str, plat_req: str, quant_req: str
 
         auto_imgsz = rules.INPUT_H if kind == "rec" else 640
         if kind in store.CLASS_KINDS:
-            active_auto = store.latest_model(kind)
+            # 按请求平台取该平台被路由到的激活源模型（平台专用 > 通用）
+            active_auto = store.latest_model(kind, platform=plat_req)
             if active_auto:
                 try:
                     auto_imgsz = int((active_auto.get("metrics") or {}).get("imgsz") or 640)
@@ -811,9 +812,10 @@ def latest_model(request: Request, kind: str = "rec", platform: str = "", format
         if not model:
             reason = "云端没有该类型的激活源模型"
     else:
-        active = store.latest_model(kind=kind)
+        # 按平台路由：平台专用激活模型优先，其次通用激活模型
+        active = store.latest_model(kind=kind, platform=plat_req)
         if not active:
-            reason = "云端没有该类型的激活源模型"
+            reason = f"云端没有适用于平台 {plat_req or '通用'} 的 {kind} 激活源模型"
         elif fmt_req in ("",) + store.PT_FORMATS:
             norm_plat = store._norm_platform(plat_req)
             if norm_plat in ("", "x86_64", "amd64", "arm64", "aarch64"):
@@ -964,7 +966,7 @@ def download_artifact_by_query(request: Request, source_version: str = "", kind:
     if not kind:
         raise HTTPException(status_code=400, detail="缺少 kind")
     if not source_version:
-        active = store.latest_model(kind=kind)
+        active = store.latest_model(kind=kind, platform=platform)
         if not active:
             raise HTTPException(status_code=404, detail="no active model")
         source_version = active["version"]

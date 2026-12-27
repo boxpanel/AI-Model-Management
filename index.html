@@ -2511,10 +2511,15 @@
       const convLine = artLinks
         ? `<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;font-size:12px;color:var(--muted)"><span>产物：</span>${artLinks}</div>`
         : (converted ? `<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;font-size:12px;color:var(--muted)"><span>已转换：</span>${converted}</div>` : '');
+      // 平台路由：声明了 platforms 的模型只对这些平台生效；未声明为通用模型
+      const plats = Array.isArray(m.platforms) ? m.platforms : [];
+      const scopeTag = plats.length
+        ? `<span class="lb-tag" title="模型按平台路由，仅对这些平台生效">平台 ${esc(plats.join(' / '))}</span>`
+        : '<span class="lb-tag" title="通用模型：适用于未单独指定模型的平台">通用</span>';
       return `<tr>
         <td>${esc(m.version)}</td>
         <td>${esc(LB_KIND_TEXT[m.kind] || m.kind || 'rec')}</td>
-        <td>${m.active ? '<span class="lb-tag labeled">当前激活</span>' : '<span class="lb-tag">未激活</span>'}</td>
+        <td>${m.active ? '<span class="lb-tag labeled">当前激活</span>' : '<span class="lb-tag">未激活</span>'} ${scopeTag}</td>
         <td style="font-size:12px">${esc(JSON.stringify(m.metrics || {}))}</td>
         <td style="font-size:12px">${esc((m.sha256 || '').slice(0, 12))}</td>
         <td><div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center">${actions.join('')}</div>${convLine}</td>

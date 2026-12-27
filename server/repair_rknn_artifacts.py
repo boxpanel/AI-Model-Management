@@ -210,7 +210,8 @@ def repair(platform: str, republish_int8: bool, timeout: float, dry_run: bool) -
 
     # 2) 逐个类型修复
     for kind in KINDS:
-        active = store.latest_model(kind)
+        # 按目标平台取路由到的激活源模型（平台专用 > 通用）
+        active = store.latest_model(kind, platform=platform)
         if not active:
             print(f"\n[{kind}] 没有激活源模型，跳过")
             continue
@@ -283,7 +284,7 @@ def repair(platform: str, republish_int8: bool, timeout: float, dry_run: bool) -
     # 4) 展示 latest 选择结果
     print("\n===== latest 选择结果（rknn） =====")
     for kind in KINDS:
-        active = store.latest_model(kind)
+        active = store.latest_model(kind, platform=platform)
         if not active:
             continue
         version = str(active.get("version") or "")

@@ -700,6 +700,38 @@ def running_job() -> dict | None:
 
 # ---------- 模型版本 ----------
 
+def _model_platforms(model: dict) -> set[str]:
+    """模型声明的适用平台集合（metrics.platforms）；空集表示通用模型。
+
+    声明了 "" / "*" / "all" / "generic" 也视为通用模型：适用于所有未单独路由的平台。
+    """
+    raw = (model.get("metrics") or {}).get("platforms")
+    if isinstance(raw, str):
+        raw = raw.replace(",", " ").split()
+    if not isinstance(raw, (list, tuple, set)):
+        return set()
+    out: set[str] = set()
+    for item in raw:
+        for p in str(item or "").replace(",", " ").split():
+            p = p.strip().lower()
+            if p in ("", "*", "all", "any", "generic"):
+                return set()
+            out.add(p)
+    return out
+
+
+def platform_family(platform: str) -> set[str]:
+    """平台及其同代兼容平台的集合（rk3568 ↔ rk3566、rk3588 ↔ rk3588s）。"""
+    p = (platform or "").strip().lower()
+    if p in GENERIC_PLATFORMS:
+        return set()
+    fam = {p} | set(PLATFORM_COMPAT.get(p, ()))
+    for key, compat in PLATFORM_COMPAT.items():
+        if p in compat:
+            fam.add(key)
+    return fam
+
+
 def _row_model(row: sqlite3.Row | None) -> dict | None:
     if row is None:
         return None
@@ -709,6 +741,7 @@ def _row_model(row: sqlite3.Row | None) -> dict | None:
         item["metrics"] = json.loads(item.get("metrics") or "{}")
     except ValueError:
         item["metrics"] = {}
+    item["platforms"] = sorted(_model_platforms(item))
     item["download_url"] = f"/api/label/models/{item['version']}/download"
     return item
 
@@ -716,14 +749,14 @@ def _row_model(row: sqlite3.Row | None) -> dict | None:
 def register_model(version: str, kind: str, path: str, metrics: dict,
                    sha256: str, active: bool = True) -> dict:
     with _conn() as conn:
-        if active:
-            conn.execute("UPDATE models SET active = 0 WHERE kind = ?", (kind,))
         conn.execute(
             """INSERT INTO models (version, kind, path, metrics, sha256, created_at, active)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, 0)""",
             (version, kind, path, json.dumps(metrics or {}, ensure_ascii=False),
-             sha256, time.time(), 1 if active else 0),
+             sha256, time.time()),
         )
+    if active:
+        activate_model(version)
     return get_model(version)  # type: ignore[return-value]
 
 
@@ -745,22 +778,78 @@ def list_models(kind: str | None = None) -> list[dict]:
     return [_row_model(r) for r in rows]  # type: ignore[misc]
 
 
-def latest_model(kind: str = "rec") -> dict | None:
+def latest_model(kind: str = "rec", platform: str = "") -> dict | None:
+    """取该类型当前激活的源模型；platform 非空时按平台路由。
+
+    路由规则：平台专用激活模型（metrics.platforms 命中该平台或同代兼容平台）优先，
+    其次通用激活模型（未声明 platforms）；都没有时返回 None。
+    不传 platform 时保持旧行为：优先通用激活模型，否则取最新 active。
+    """
     with _conn() as conn:
-        row = conn.execute(
-            "SELECT * FROM models WHERE kind = ? AND active = 1 ORDER BY id DESC LIMIT 1",
+        rows = conn.execute(
+            "SELECT * FROM models WHERE kind = ? AND active = 1 ORDER BY id DESC",
             (kind,),
-        ).fetchone()
-    return _row_model(row)
+        ).fetchall()
+    models = [_row_model(r) for r in rows]
+    if not models:
+        return None
+    generic = next((m for m in models if not _model_platforms(m)), None)
+    if not platform:
+        return generic or models[0]
+    fam = platform_family(platform)
+    for m in models:
+        plats = _model_platforms(m)
+        if plats and (plats & fam):
+            return m
+    return generic
 
 
 def activate_model(version: str) -> dict | None:
+    """激活模型（按平台槽位）。
+
+    - 通用模型（未声明 platforms）：沿用旧语义，独占该 kind 的激活位；
+    - 平台专用模型（metrics.platforms 非空）：只顶掉同一平台族上已有的专用激活模型，
+      通用模型保留为其它平台的兜底。
+    """
     model = get_model(version)
     if not model:
         return None
+    kind = model["kind"]
+    plats = _model_platforms(model)
+    fam: set[str] = set()
+    for p in plats:
+        fam |= platform_family(p)
     with _conn() as conn:
-        conn.execute("UPDATE models SET active = 0 WHERE kind = ?", (model["kind"],))
+        if not plats:
+            conn.execute("UPDATE models SET active = 0 WHERE kind = ?", (kind,))
+        else:
+            rows = conn.execute(
+                "SELECT version, metrics FROM models WHERE kind = ? AND active = 1", (kind,)
+            ).fetchall()
+            for row in rows:
+                try:
+                    other_metrics = json.loads(row["metrics"] or "{}")
+                except ValueError:
+                    other_metrics = {}
+                other = _model_platforms({"metrics": other_metrics})
+                if other and (other & fam):
+                    conn.execute("UPDATE models SET active = 0 WHERE version = ?", (row["version"],))
         conn.execute("UPDATE models SET active = 1 WHERE version = ?", (version,))
+    return get_model(version)
+
+
+def update_model_metrics(version: str, metrics: dict) -> dict | None:
+    """合并更新模型的 metrics（如 imgsz / platforms 平台路由声明）。"""
+    model = get_model(version)
+    if not model:
+        return None
+    merged = dict(model.get("metrics") or {})
+    merged.update(metrics or {})
+    with _conn() as conn:
+        conn.execute(
+            "UPDATE models SET metrics = ? WHERE version = ?",
+            (json.dumps(merged, ensure_ascii=False), version),
+        )
     return get_model(version)
 
 
@@ -962,7 +1051,7 @@ def find_artifact(source_version: str, kind: str, format: str, platform: str = "
 def latest_artifact(kind: str, format: str, platform: str = "",
                     quant: str | None = None) -> dict | None:
     """按当前活跃源版本查找匹配产物；没有活跃源版本时返回 None。"""
-    model = latest_model(kind)
+    model = latest_model(kind, platform=platform)
     if not model:
         return None
     return find_artifact(model["version"], kind, format, platform=platform, quant=quant)
@@ -1123,12 +1212,13 @@ def expected_device_model(item: dict, active: dict[str, dict],
     - 旧客户端（无 format/platform）仍按同类型激活源权重比较；
     - 云端没有活跃源版本或找不到匹配产物时返回 None。
     """
-    src = active.get(item["kind"])
-    if not src:
-        return None
     info = dev_info.get(item["device_id"]) or {}
     fmt = _device_model_format(item)
     plat = (item.get("platform") or info.get("platform") or "").strip().lower()
+    # 按设备平台路由到该平台应得的激活源模型（平台专用优先，其次通用模型）
+    src = latest_model(item["kind"], platform=plat)
+    if not src:
+        return None
     if fmt in PT_FORMATS or fmt == "":
         # 源权重格式：仅当平台为通用/桌面（空、generic、any、x86_64、arm64）时才应比对 .pt
         if plat in ("", "generic", "any", "x86_64", "amd64", "arm64", "aarch64"):
