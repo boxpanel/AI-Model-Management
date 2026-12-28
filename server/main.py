@@ -4,9 +4,11 @@ import asyncio
 import base64
 import io
 import json
+import os
 import re
 import shutil
 import struct
+import threading
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -246,6 +248,52 @@ async def on_startup() -> None:
         print(f"[VisionLab] HTTPS 证书签发已就绪（Root CA SHA256 {ca_info['sha256']}，安装说明页 /cert）")
     except Exception as exc:
         print(f"[VisionLab][警告] 初始化 HTTPS Root CA 失败: {exc}")
+    # 给服务器自身签发 HTTPS 证书（本地 Root CA 签发），并启动 HTTPS 监听
+    try:
+        srv_crt, srv_key = pki.ensure_server_cert()
+        srv_info = pki.server_info()
+        print(f"[VisionLab] 服务器 HTTPS 证书已就绪（SHA256 {srv_info['sha256']}，SAN={srv_info['sans']}）")
+        _start_pki_https_listener(srv_crt, srv_key)
+    except Exception as exc:
+        print(f"[VisionLab][警告] 服务器 HTTPS 证书签发/监听失败（HTTP 不受影响）: {exc}")
+
+
+_HTTPS_THREAD_STARTED = False
+
+
+def _start_pki_https_listener(cert_path: Path, key_path: Path) -> None:
+    """用 Root CA 签发的服务器证书启动 HTTPS 监听（默认 443，PKI_HTTPS_PORT=0 关闭）。"""
+    global _HTTPS_THREAD_STARTED
+    if _HTTPS_THREAD_STARTED:
+        return
+    raw = (os.getenv("PKI_HTTPS_PORT", "443") or "443").strip()
+    try:
+        port = int(raw)
+    except ValueError:
+        port = 443
+    if port <= 0:
+        return
+    try:
+        from uvicorn import Config, Server
+    except Exception as exc:
+        print(f"[VisionLab][警告] HTTPS 监听未启动（uvicorn 不可用）: {exc}")
+        return
+
+    def _run() -> None:
+        try:
+            # lifespan="off"：复用主 HTTP 服务的启动结果，避免重复执行 startup
+            cfg = Config(
+                app=app, host="0.0.0.0", port=port,
+                ssl_certfile=str(cert_path), ssl_keyfile=str(key_path),
+                lifespan="off", log_level="warning",
+            )
+            Server(cfg).run()
+        except BaseException as exc:
+            print(f"[VisionLab][警告] HTTPS 端口 {port} 监听失败（HTTP 仍可用）: {exc}")
+
+    _HTTPS_THREAD_STARTED = True
+    threading.Thread(target=_run, name="pki-https", daemon=True).start()
+    print(f"[VisionLab] HTTPS 监听已启动：https://<服务器IP>:{port}/（证书由本地 Root CA 签发，访问端需先安装根证书）")
 
 
 # ---------- 登录认证 ----------
@@ -460,8 +508,11 @@ def _is_labeler_path(path: str, method: str) -> bool:
 @app.middleware("http")
 async def auth_middleware(request: Any, call_next: Any) -> Any:
     path = request.url.path
-    # 根证书下载/info：手机/电脑安装信任前即可访问，无需登录
-    if request.method == "GET" and path in ("/api/pki/root.crt", "/api/pki/root.pem", "/api/pki/info"):
+    # 根证书/服务器证书下载与 info：手机/电脑安装信任前即可访问，无需登录
+    if request.method == "GET" and path in (
+        "/api/pki/root.crt", "/api/pki/root.pem", "/api/pki/info",
+        "/api/pki/server.crt", "/api/pki/server/info",
+    ):
         return await call_next(request)
     if path.startswith("/api/") and path not in ("/api/login", "/api/health"):
         if _is_device_path(path, request.method):
@@ -528,6 +579,24 @@ async def pki_sign(payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.get("/api/pki/server.crt")
+async def pki_server_cert() -> FileResponse:
+    """下载服务器自身的 HTTPS 证书（由本地 Root CA 签发）。"""
+    path, _ = pki.ensure_server_cert()
+    return FileResponse(
+        path,
+        media_type="application/x-x509-user-cert",
+        filename="visionlab-server.crt",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
+
+@app.get("/api/pki/server/info")
+async def pki_server_info() -> dict[str, Any]:
+    """服务器自身 HTTPS 证书信息（SAN、指纹、有效期）。"""
+    return pki.server_info()
+
+
 @app.get("/cert", response_class=HTMLResponse)
 async def cert_page() -> HTMLResponse:
     """根证书安装说明页（手机/电脑访问设备 HTTPS 地址前安装一次）。"""
@@ -547,7 +616,7 @@ p,li{{font-size:14px;line-height:1.75;color:#43516a;}} code{{font-size:12px;back
 .note{{background:#f7f9fd;border:1px solid #e4eaf5;border-radius:9px;padding:10px 14px;font-size:13px;color:#43516a;}}
 </style></head><body><div class="box">
 <h1>VisionLab 根证书安装</h1>
-<p>设备（摄像头/雷达客户端）的 HTTPS 证书由本服务器签发。在访问设备地址（如 <code>https://设备IP:8443/</code>）之前，请先在手机/电脑上安装一次下面的根证书，安装后浏览器不再提示「连接不安全」，设备换 IP 也无需重新安装。</p>
+<p>服务器自身（<code>https://服务器IP</code>）与设备（摄像头/雷达客户端，<code>https://设备IP:8443/</code>）的 HTTPS 证书均由本 Root CA 签发。首次访问前请在手机/电脑上安装一次下面的根证书，安装后浏览器不再提示「连接不安全」，服务器或设备换 IP 也无需重新安装。</p>
 <p><a class="btn" href="/api/pki/root.crt">下载根证书 visionlab-root-ca.crt</a></p>
 <p class="note">SHA-256 指纹：<br><code>{fp_fmt}</code><br>根证书主题：<code>{info["subject"]}</code></p>
 <h2>Windows</h2><p>双击下载的 <code>visionlab-root-ca.crt</code> → 安装证书 → 选择「本地计算机」→ 将所有证书放入下列存储 → 浏览 → 受信任的根证书颁发机构 → 完成 → 重启浏览器。</p>

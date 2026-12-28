@@ -235,16 +235,24 @@ echo "  - 工作目录就绪"
 # 安装时即生成 Root CA（label_data/pki/root_ca.crt / root_ca.key），
 # 服务启动后即可为设备签发证书：POST /api/pki/sign、GET /api/pki/root.crt、GET /cert
 echo "  - 初始化 HTTPS 证书签发（本地 Root CA）…"
-PKI_FP="$("$VENV_PY" -c '
+PKI_OUT="$("$VENV_PY" -c '
 import sys
 sys.path.insert(0, ".")
 from server import pki
-print(pki.info()["sha256"])
+ca = pki.info()
+srv = pki.server_info()
+print(ca["sha256"] + "|" + srv["sha256"] + "|" + ",".join(srv["sans"]["ip"] + srv["sans"]["dns"]))
 ' 2>/dev/null || true)"
-if [ -n "$PKI_FP" ]; then
+PKI_FP="${PKI_OUT%%|*}"
+PKI_REST="${PKI_OUT#*|}"
+SERVER_CERT_FP="${PKI_REST%%|*}"
+SERVER_CERT_SANS="${PKI_REST#*|}"
+if [ -n "$PKI_FP" ] && [ "$PKI_FP" != "$PKI_OUT" ]; then
   echo "  - Root CA 就绪（SHA256 ${PKI_FP}）"
+  echo "  - 服务器 HTTPS 证书已签发（SHA256 ${SERVER_CERT_FP}，SAN: ${SERVER_CERT_SANS}）"
 else
-  echo "  [警告] Root CA 初始化失败（服务首次启动时会重试；请确认 cryptography 已安装）"
+  PKI_FP=""
+  echo "  [警告] Root CA/服务器证书初始化失败（服务首次启动时会重试；请确认 cryptography 已安装）"
 fi
 
 # ---------- 询问安装配置（端口 / 账号 / 密码） ----------
@@ -402,6 +410,8 @@ echo ""
 echo "  HTTPS 证书签发: 已就绪（Root CA SHA256 ${PKI_FP:-见 label_data/pki/root_ca.crt}）"
 echo "    根证书下载:   http://${SERVER_IP}:${SERVER_PORT}/api/pki/root.crt"
 echo "    安装说明页:   http://${SERVER_IP}:${SERVER_PORT}/cert"
+echo "    服务器 HTTPS: https://${SERVER_IP}/（证书由本地 Root CA 签发，端口 443，访问前先安装根证书）"
+echo "    服务器证书:   http://${SERVER_IP}:${SERVER_PORT}/api/pki/server.crt"
 echo "    设备接入:     客户端安装/启动时填写本服务器地址即自动申请证书（换 IP 自动重签，无需重装根证书）"
 echo ""
 echo "  登录账号:   ${ADMIN_USER}"
