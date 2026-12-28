@@ -58,6 +58,11 @@ def _check_token(request: Request) -> None:
         raise HTTPException(status_code=401, detail="invalid cloud token")
 
 
+def _username(request: Request) -> str:
+    """当前登录用户名（由 main.py 鉴权中间件写入 request.state）。"""
+    return str(getattr(request.state, "username", "") or "")
+
+
 def _normalize_text(text: str) -> str:
     return "".join(ch for ch in (text or "").strip().upper() if not ch.isspace())
 
@@ -328,15 +333,56 @@ async def upload_sample(
 @router.get("/samples")
 def list_samples(status: str | None = None, limit: int = 200, offset: int = 0,
                  device_id: str | None = None, kind: str = "rec",
-                 country: str | None = None) -> dict:
+                 country: str | None = None, labeled_by: str | None = None,
+                 ts_from: float | None = None, ts_to: float | None = None) -> dict:
     limit = max(1, min(int(limit), 500))
     k = _sample_kind(kind)
     c = store.normalize_country(country) if country else None
     return {
         "items": store.list_samples(status=status or None, limit=limit, offset=offset,
-                                    device_id=device_id or None, kind=k, country=c),
+                                    device_id=device_id or None, kind=k, country=c,
+                                    labeled_by=(labeled_by or "").strip() or None,
+                                    ts_from=ts_from, ts_to=ts_to),
         "counts": store.counts(kind=k, country=c),
     }
+
+
+@router.get("/labelers")
+def list_labelers() -> dict:
+    """标注人下拉列表：现有账号 + 历史标注记录中出现过的用户名。"""
+    names: list[str] = []
+    seen: set[str] = set()
+    try:
+        if _db is not None:
+            for u in _db.get_users():
+                n = str(u.get("username") or "").strip()
+                if n and n not in seen:
+                    seen.add(n)
+                    names.append(n)
+    except Exception:
+        pass
+    for n in store.list_labelers():
+        if n and n not in seen:
+            seen.add(n)
+            names.append(n)
+    return {"items": names}
+
+
+@router.get("/records")
+def list_records(username: str | None = None, kind: str | None = None,
+                 action: str | None = None, ts_from: float | None = None,
+                 ts_to: float | None = None, limit: int = 100, offset: int = 0) -> dict:
+    """标注记录查询：谁/什么时间/对哪个样本做了什么（支持按人、类型、操作、日期过滤）。"""
+    limit = max(1, min(int(limit), 500))
+    k = _sample_kind(kind) if kind else None
+    items, total = store.list_label_records(
+        username=(username or "").strip() or None,
+        kind=k,
+        action=(action or "").strip() or None,
+        ts_from=ts_from, ts_to=ts_to,
+        limit=limit, offset=max(0, int(offset)),
+    )
+    return {"items": items, "total": total}
 
 
 @router.get("/devices")
@@ -427,6 +473,7 @@ def sample_image(sid: int) -> FileResponse:
 @router.post("/samples/{sid}/label")
 async def label_sample(sid: int, request: Request) -> dict:
     _check_token(request)
+    uname = _username(request)
     body = await request.json()
     sample = await run_in_threadpool(store.get_sample, sid)
     if not sample:
@@ -439,7 +486,8 @@ async def label_sample(sid: int, request: Request) -> dict:
             if sample.get("kind") == "pdet" else _clean_boxes(body.get("boxes"))
         )
         sample = await run_in_threadpool(
-            store.label_det_sample, sid, json.dumps(clean, ensure_ascii=False), "labeled"
+            store.label_det_sample, sid, json.dumps(clean, ensure_ascii=False), "labeled",
+            uname, f"{len(clean)} 个框",
         )
         return sample
     text = _normalize_text(body.get("correct_text", ""))
@@ -448,7 +496,8 @@ async def label_sample(sid: int, request: Request) -> dict:
         raise HTTPException(status_code=400, detail="车牌格式不合法（需省份简称+字母+4~5位）")
     if color and color not in rules.COLORS:
         raise HTTPException(status_code=400, detail="未知车牌颜色")
-    sample = await run_in_threadpool(store.label_sample, sid, text, color, "labeled")
+    sample = await run_in_threadpool(store.label_sample, sid, text, color, "labeled",
+                                     None, uname, f"{text} {color}".strip())
     if not sample:
         raise HTTPException(status_code=404, detail="sample not found")
     return sample
@@ -457,23 +506,25 @@ async def label_sample(sid: int, request: Request) -> dict:
 @router.post("/samples/{sid}/ignore")
 def ignore_sample(sid: int, request: Request) -> dict:
     _check_token(request)
+    uname = _username(request)
     sample = store.get_sample(sid)
     if not sample:
         raise HTTPException(status_code=404, detail="sample not found")
     if sample.get("kind") in ("det", "pdet"):
-        return store.set_sample_status(sid, "ignored")
-    return store.label_sample(sid, "", "", status="ignored")
+        return store.set_sample_status(sid, "ignored", uname, "忽略")
+    return store.label_sample(sid, "", "", status="ignored", username=uname, detail="忽略")
 
 
 @router.post("/samples/{sid}/pending")
 def restore_sample(sid: int, request: Request) -> dict:
     _check_token(request)
+    uname = _username(request)
     sample = store.get_sample(sid)
     if not sample:
         raise HTTPException(status_code=404, detail="sample not found")
     if sample.get("kind") in ("det", "pdet"):
-        return store.set_sample_status(sid, "pending")
-    return store.label_sample(sid, "", "", status="pending")
+        return store.set_sample_status(sid, "pending", uname, "退回待标注")
+    return store.label_sample(sid, "", "", status="pending", username=uname, detail="退回待标注")
 
 
 @router.delete("/samples/{sid}")
@@ -482,6 +533,48 @@ def delete_sample(sid: int, request: Request) -> dict:
     if not store.delete_sample(sid):
         raise HTTPException(status_code=404, detail="sample not found")
     return {"ok": True}
+
+
+@router.post("/samples/batch-delete")
+async def batch_delete_samples(request: Request) -> dict:
+    """批量删除样本。
+
+    - body.ids=[1,2,...]：按 id 列表删除（页面勾选后批量删除）
+    - body.filter={status,kind,device_id,country}：按当前筛选删除该状态下的全部样本
+    返回 {"ok": True, "deleted": 实际删除条数}。
+    """
+    _check_token(request)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    raw_ids = body.get("ids")
+    ids: list[int] = []
+    if isinstance(raw_ids, list):
+        for v in raw_ids:
+            try:
+                ids.append(int(v))
+            except (TypeError, ValueError):
+                continue
+    if ids:
+        deleted = await run_in_threadpool(store.delete_samples, ids=ids)
+        return {"ok": True, "deleted": int(deleted)}
+    flt = body.get("filter")
+    if not isinstance(flt, dict):
+        raise HTTPException(status_code=400, detail="缺少 ids 或 filter")
+    status = str(flt.get("status") or "").strip()
+    if status not in ("pending", "labeled", "ignored"):
+        raise HTTPException(status_code=400, detail="filter.status 仅支持 pending/labeled/ignored")
+    kind = _sample_kind(flt.get("kind")) if flt.get("kind") else None
+    device_id = str(flt.get("device_id") or "").strip() or None
+    country = str(flt.get("country") or "").strip() or None
+    deleted = await run_in_threadpool(
+        store.delete_samples, status=status, kind=kind,
+        device_id=device_id, country=country,
+    )
+    return {"ok": True, "deleted": int(deleted)}
 
 
 # ---------- 训练任务 ----------

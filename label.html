@@ -1,0 +1,1005 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>图片标注</title>
+  <style>
+    :root { --ink:#16233e; --muted:#74809a; --line:#e7ebf2; --brand:#315eea; --brand-soft:#edf2ff; --bg:#f6f8fc; --card:#fff; --success:#1a9a71; }
+    * { box-sizing:border-box; }
+    html, body { margin:0; padding:0; }
+    body { background:var(--bg); color:var(--ink); font-family:"Microsoft YaHei", "PingFang SC", system-ui, sans-serif; padding-bottom:40px; }
+    .topbar { display:flex; align-items:center; justify-content:space-between; gap:14px; padding:14px clamp(16px,3vw,40px); background:#111c34; color:#fff; position:sticky; top:0; z-index:20; }
+    .brand { display:flex; align-items:center; gap:10px; font-weight:700; font-size:18px; }
+    .brand-mark { width:30px; height:30px; border-radius:9px; display:grid; place-items:center; background:linear-gradient(135deg,#5d89ff,#3762e8); font-size:14px; }
+    .top-right { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+    .user-chip { font-size:13px; color:#c9d6ef; }
+    main { padding:22px clamp(16px,3vw,40px); max-width:1680px; margin:0 auto; }
+    .btn { height:36px; padding:0 14px; border-radius:8px; border:1px solid #d9e0ec; background:#fff; color:#44516a; cursor:pointer; font:inherit; font-size:13px; text-decoration:none; display:inline-flex; align-items:center; }
+    .btn.primary { border-color:var(--brand); background:var(--brand); color:#fff; box-shadow:0 6px 13px rgba(49,94,234,.18); }
+    .toast { position:fixed; right:25px; bottom:24px; background:#17315a; color:#fff; padding:12px 17px; border-radius:9px; font-size:13px; opacity:0; transform:translateY(12px); pointer-events:none; transition:.25s; z-index:200; }
+    .toast.show { opacity:1; transform:none; }
+    .text-small { color:var(--muted); font-size:12px; }
+    .empty-state { padding:38px 0; text-align:center; color:var(--muted); font-size:13px; }
+    /* 登录 */
+    .login-mask { position:fixed; inset:0; z-index:100; display:flex; align-items:center; justify-content:center; background:linear-gradient(135deg,#0f172a,#1e2a4a); }
+    .login-box { width:min(360px,90vw); background:#fff; border-radius:16px; padding:38px 34px; box-shadow:0 24px 60px rgba(0,0,0,.35); text-align:center; }
+    .login-box h1 { font-size:26px; margin:0 0 4px; }
+    .login-box p { color:var(--muted); font-size:13px; margin:0 0 26px; }
+    .login-box input { width:100%; height:44px; margin-bottom:13px; padding:0 14px; border:1px solid #dce2ed; border-radius:9px; font:inherit; font-size:14px; outline:none; }
+    .login-box input:focus { border-color:var(--brand); }
+    .login-box .btn { width:100%; height:44px; font-size:15px; justify-content:center; }
+    .login-error { min-height:18px; color:#bd4c55; font-size:12px; margin-bottom:8px; }
+    /* 页签 / 工具栏 */
+    .lb-tabs { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:18px; align-items:center; }
+    .lb-tab { padding:8px 16px; border:1px solid #dce2ed; border-radius:8px; background:#fff; color:#526078; font-size:13px; cursor:pointer; transition:.15s; }
+    .lb-tab:hover { border-color:#b9c8ee; }
+    .lb-tab.on { border-color:var(--brand); background:var(--brand-soft); color:#3058cc; font-weight:600; }
+    .lb-toolbar { display:flex; flex-wrap:wrap; gap:16px; align-items:flex-end; margin-bottom:16px; }
+    .lb-toolbar label { display:block; color:#526078; font-size:13px; margin-bottom:6px; }
+    .lb-toolbar select { width:auto; min-width:150px; height:36px; padding:0 11px; border:1px solid #dce2ed; border-radius:7px; background:#fff; color:var(--ink); font:inherit; font-size:13px; outline:none; }
+    .lb-toolbar input[type="date"] { width:auto; height:36px; padding:0 10px; border:1px solid #dce2ed; border-radius:7px; background:#fff; color:var(--ink); font:inherit; font-size:13px; outline:none; }
+    .lb-chips { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px; }
+    .lb-chip { display:inline-flex; align-items:center; gap:6px; padding:5px 12px; border-radius:999px; background:#f4f7fc; border:1px solid var(--line); color:var(--muted); font-size:12px; }
+    .lb-chip b { color:var(--ink); font-weight:600; }
+    /* 样本卡片 */
+    .lb-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(320px,1fr)); gap:14px; }
+    .lb-card { border:1px solid var(--line); border-radius:12px; background:#fff; padding:12px; display:flex; flex-direction:column; gap:9px; position:relative; }
+    .lb-thumb { position:relative; }
+    .lb-thumb img { width:100%; height:120px; object-fit:contain; background:#f4f6fb; border-radius:8px; display:block; }
+    .lb-card-actions { display:flex; gap:6px; flex-wrap:wrap; }
+    .lb-card-actions .btn { height:32px; padding:0 10px; font-size:12px; }
+    .btn-link { display:inline-flex; align-items:center; padding:3px 8px; border:1px solid #d9e0ec; border-radius:6px; color:#43516a; font-size:12px; text-decoration:none; background:#fff; cursor:pointer; transition:.15s; }
+    .btn-link:hover { border-color:var(--brand); color:var(--brand); background:var(--brand-soft); }
+    .btn-link.danger { color:#bd4c55; border-color:#f0ccd0; }
+    /* 检测图片与放大/拖拽/画框 */
+    .lb-det-view { position:relative; width:100%; overflow:hidden; border-radius:8px; background:#f4f6fb; cursor:crosshair; user-select:none; }
+    .lb-det-view.panning { cursor:grabbing; }
+    .lb-det-wrap { position:relative; width:100%; user-select:none; transform-origin:0 0; --lb-zoom:1; }
+    .lb-det-wrap img { width:100%; height:auto; display:block; border-radius:8px; cursor:inherit; background:#f4f6fb; }
+    .lb-det-overlay { position:absolute; inset:0; pointer-events:none; }
+    .lb-det-box { position:absolute; border:calc(2px / var(--lb-zoom, 1)) solid var(--brand); background:rgba(49,94,234,.12); pointer-events:auto; cursor:move; z-index:1; }
+    .lb-det-view.panning .lb-det-box { cursor:grabbing; }
+    .lb-det-box.sel { border-color:#e69a37; background:rgba(230,154,55,.18); }
+    .lb-det-box.temp { border-style:dashed; border-color:#1a9a71; background:rgba(26,154,113,.10); pointer-events:none; }
+    .lb-edge { position:absolute; z-index:2; }
+    .lb-edge.n { left:0; right:0; top:calc(-4px / var(--lb-zoom, 1)); height:calc(8px / var(--lb-zoom, 1)); cursor:ns-resize; }
+    .lb-edge.s { left:0; right:0; bottom:calc(-4px / var(--lb-zoom, 1)); height:calc(8px / var(--lb-zoom, 1)); cursor:ns-resize; }
+    .lb-edge.w { top:0; bottom:0; left:calc(-4px / var(--lb-zoom, 1)); width:calc(8px / var(--lb-zoom, 1)); cursor:ew-resize; }
+    .lb-edge.e { top:0; bottom:0; right:calc(-4px / var(--lb-zoom, 1)); width:calc(8px / var(--lb-zoom, 1)); cursor:ew-resize; }
+    .lb-edge.nw, .lb-edge.ne, .lb-edge.se, .lb-edge.sw { width:calc(12px / var(--lb-zoom, 1)); height:calc(12px / var(--lb-zoom, 1)); z-index:3; }
+    .lb-edge.nw { left:calc(-6px / var(--lb-zoom, 1)); top:calc(-6px / var(--lb-zoom, 1)); cursor:nwse-resize; }
+    .lb-edge.ne { right:calc(-6px / var(--lb-zoom, 1)); top:calc(-6px / var(--lb-zoom, 1)); cursor:nesw-resize; }
+    .lb-edge.se { right:calc(-6px / var(--lb-zoom, 1)); bottom:calc(-6px / var(--lb-zoom, 1)); cursor:nwse-resize; }
+    .lb-edge.sw { left:calc(-6px / var(--lb-zoom, 1)); bottom:calc(-6px / var(--lb-zoom, 1)); cursor:nesw-resize; }
+    .lb-quad-svg { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:2; overflow:visible; }
+    .lb-quad-poly { fill:rgba(49,94,234,.10); stroke:var(--brand); stroke-width:2; vector-effect:non-scaling-stroke; }
+    .lb-quad-poly.sel { fill:rgba(230,154,55,.16); stroke:#e69a37; }
+    .lb-quad-pt { position:absolute; width:calc(12px / var(--lb-zoom, 1)); height:calc(12px / var(--lb-zoom, 1)); margin:calc(-6px / var(--lb-zoom, 1)) 0 0 calc(-6px / var(--lb-zoom, 1)); border-radius:50%; background:#1a9a71; border:calc(2px / var(--lb-zoom, 1)) solid #fff; box-shadow:0 1px 4px rgba(0,0,0,.3); pointer-events:auto; cursor:grab; z-index:3; }
+    .lb-quad-pt.sel { background:#e69a37; }
+    .lb-det-label { position:absolute; left:0; bottom:calc(100% + 2px / var(--lb-zoom, 1)); transform:scale(calc(1 / var(--lb-zoom, 1))); transform-origin:left bottom; background:rgba(22,35,62,.86); color:#fff; font-size:11px; padding:0 5px; border-radius:4px; white-space:nowrap; }
+    .lb-zoom-bar { position:absolute; top:6px; right:6px; z-index:5; display:flex; align-items:center; gap:3px; padding:3px 4px; border-radius:8px; background:rgba(22,35,62,.78); color:#fff; font-size:11px; user-select:none; }
+    .lb-zoom-bar button { border:0; border-radius:5px; padding:3px 7px; background:rgba(255,255,255,.14); color:#e8eefc; font:inherit; cursor:pointer; }
+    .lb-zoom-bar button:hover { background:rgba(255,255,255,.28); }
+    .lb-zoom-pct { min-width:36px; text-align:center; }
+    .lb-box-list { display:flex; flex-direction:column; gap:5px; max-height:132px; overflow:auto; }
+    .lb-box-row { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); padding:2px 4px; border-radius:5px; }
+    .lb-box-row.sel { background:#fff6e8; color:var(--ink); }
+    .lb-box-row select { flex:1; height:28px; padding:0 6px; font-size:12px; border:1px solid #dce2ed; border-radius:6px; }
+    .lb-meta { color:var(--muted); font-size:12px; display:flex; flex-direction:column; gap:4px; }
+    .lb-meta b { color:#43516a; font-weight:500; }
+    .lb-meta-row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+    .lb-input-row { display:flex; gap:6px; }
+    .lb-input-row input { flex:1; height:34px; padding:0 10px; border:1px solid #dce2ed; border-radius:7px; font:inherit; font-size:13px; min-width:0; }
+    .lb-input-row select { width:98px; height:34px; padding:0 6px; border:1px solid #dce2ed; border-radius:7px; font:inherit; font-size:13px; }
+    .lb-tag { display:inline-block; padding:1px 8px; border-radius:999px; font-size:11px; border:1px solid var(--line); color:var(--muted); }
+    .lb-tag.pending { color:#9a6700; border-color:#f3dfb8; background:#fff9ee; }
+    .lb-tag.labeled { color:#1a9a71; border-color:#cdeee2; background:#effbf7; }
+    .lb-tag.ignored { color:#6f7b90; background:#f3f5f8; }
+    .lb-loadmore { display:flex; justify-content:center; margin-top:16px; }
+    /* 标注记录表格 */
+    .table-wrap { overflow:auto; border:1px solid var(--line); border-radius:10px; margin-top:4px; background:#fff; }
+    .lb-table { width:100%; border-collapse:collapse; font-size:13px; }
+    .lb-table th { text-align:left; padding:9px 12px; background:#f4f7fc; color:var(--muted); font-size:12px; font-weight:600; border-bottom:1px solid var(--line); white-space:nowrap; }
+    .lb-table td { padding:9px 12px; border-bottom:1px solid #eef2f9; color:#43516a; vertical-align:top; }
+    .lb-table tr:last-child td { border-bottom:0; }
+  </style>
+</head>
+<body>
+  <div class="login-mask" id="login-mask" style="display:none">
+    <div class="login-box">
+      <h1>VisionLab</h1>
+      <p>YOLO 训练管理平台</p>
+      <input id="login-user" type="text" placeholder="用户名" value="admin" autocomplete="username" />
+      <input id="login-pwd" type="password" placeholder="密码" autocomplete="current-password" />
+      <div class="login-error" id="login-error"></div>
+      <button class="btn primary" id="login-btn" type="button">登 录</button>
+    </div>
+  </div>
+
+  <div class="topbar">
+    <div class="brand"><span class="brand-mark">Y</span>图片标注</div>
+    <div class="top-right">
+      <span class="user-chip" id="user-chip"></span>
+      <button class="btn" id="logout-btn" type="button">退出登录</button>
+    </div>
+  </div>
+
+  <main>
+    <div class="lb-tabs">
+      <button class="lb-tab on" data-lbtab="pending" type="button">待标注</button>
+      <button class="lb-tab" data-lbtab="labeled" type="button">已标注</button>
+      <button class="lb-tab" data-lbtab="ignored" type="button">已忽略</button>
+      <button class="lb-tab" data-lbtab="records" type="button">标注记录</button>
+      <button class="btn" id="refresh-btn" type="button" style="margin-left:auto">刷新</button>
+    </div>
+
+    <div id="panel-samples">
+      <div class="lb-toolbar">
+        <div><label for="lb-kind">样本类型</label><select id="lb-kind"><option value="rec">车牌识别（rec）</option><option value="det">目标检测（det）</option><option value="pdet">车牌检测（pdet）</option></select></div>
+        <div><label for="lb-device">设备筛选</label><select id="lb-device"><option value="">全部设备</option></select></div>
+        <div><label for="lb-country">国家</label><select id="lb-country"></select></div>
+        <div><label for="lb-labeled-by">标注人</label><select id="lb-labeled-by"><option value="">全部标注人</option></select></div>
+        <div><label for="lb-date-from">标注开始日期</label><input id="lb-date-from" type="date" /></div>
+        <div><label for="lb-date-to">标注结束日期</label><input id="lb-date-to" type="date" /></div>
+      </div>
+      <div class="lb-chips" id="lb-counts"></div>
+      <div class="lb-grid" id="lb-sample-grid"></div>
+      <div class="empty-state" id="lb-sample-empty" style="display:none">暂无样本</div>
+      <div class="lb-loadmore"><button class="btn" id="lb-loadmore-btn" type="button" style="display:none">加载更多</button></div>
+    </div>
+
+    <div id="panel-records" style="display:none">
+      <div class="lb-toolbar">
+        <div><label for="lb-rec-kind">样本类型</label><select id="lb-rec-kind"><option value="">全部类型</option><option value="rec">车牌识别（rec）</option><option value="det">目标检测（det）</option><option value="pdet">车牌检测（pdet）</option></select></div>
+        <div><label for="lb-rec-action">操作</label><select id="lb-rec-action"><option value="">全部操作</option><option value="label">标注</option><option value="ignore">忽略</option><option value="pending">退回待标注</option></select></div>
+        <div><label for="lb-rec-user">标注人</label><select id="lb-rec-user"><option value="">全部标注人</option></select></div>
+        <div><label for="lb-rec-from">开始日期</label><input id="lb-rec-from" type="date" /></div>
+        <div><label for="lb-rec-to">结束日期</label><input id="lb-rec-to" type="date" /></div>
+        <div><button class="btn primary" id="lb-rec-query" type="button">查询</button></div>
+      </div>
+      <div class="lb-chips"><span class="lb-chip" id="lb-rec-summary">共 0 条标注记录</span></div>
+      <div class="table-wrap"><table class="lb-table"><thead><tr><th>时间</th><th>样本</th><th>样本类型</th><th>操作</th><th>标注人</th><th>内容</th><th>设备</th><th>国家</th></tr></thead><tbody id="lb-rec-body"><tr><td colspan="8" style="color:var(--muted)">暂无标注记录</td></tr></tbody></table></div>
+      <div class="lb-loadmore"><button class="btn" id="lb-rec-more" type="button" style="display:none">加载更多</button></div>
+    </div>
+  </main>
+
+  <div class="toast" id="toast" role="status"></div>
+
+  <script>
+    const API_BASE = window.location.origin;
+    const LB_API = '/api/label';
+    const LB_COLORS = ['蓝色', '黄色', '绿色', '白色', '黑色'];
+    const LB_KIND_TEXT = { rec: '车牌识别', det: '目标检测', pdet: '车牌检测' };
+    const LB_STATUS_TEXT = { pending: '待标注', labeled: '已标注', ignored: '已忽略' };
+    const lbState = { tab: 'pending', kind: 'rec', offset: 0, limit: 60, lastCounts: {}, recOffset: 0, recLimit: 100, recItems: [] };
+    const classes = { det: [], pdet: [] };
+    const detState = {};
+    let lastCls = 'person';
+    let authToken = localStorage.getItem('visionlab-token') || '';
+    let currentUser = null;
+
+    function $(id) { return document.getElementById(id); }
+    function esc(s) {
+      return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+    function parseErr(e) {
+      const msg = (e && e.message) || '';
+      try { const j = JSON.parse(msg); return j.detail || msg; } catch (_) { return msg; }
+    }
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = $('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+    }
+    function fmtTime(ts) {
+      if (!ts) return '-';
+      const d = new Date(ts * 1000), p = (n) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    }
+    function dateTs(id, endOfDay) {
+      const el = $(id);
+      const v = el ? el.value : '';
+      if (!v) return null;
+      const d = new Date(v + 'T00:00:00');
+      if (Number.isNaN(d.getTime())) return null;
+      if (endOfDay) d.setDate(d.getDate() + 1);
+      return d.getTime() / 1000 - (endOfDay ? 0.001 : 0);
+    }
+    function lbAuth(url) {
+      if (!authToken) return url;
+      return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(authToken);
+    }
+    function clsLabel(kind, name) {
+      const hit = (classes[kind] || []).find((c) => c.name === name);
+      if (!hit) return name;
+      return hit.cn ? `${hit.name} ${hit.cn}` : hit.name;
+    }
+    function labelerRow(s) {
+      if (!s.labeled_by && !s.labeled_at) return '';
+      return `<div class="lb-meta-row"><span>标注人：<b>${esc(s.labeled_by || '-')}</b></span><span>标注时间：<b>${s.labeled_at ? fmtTime(s.labeled_at) : '-'}</b></span></div>`;
+    }
+
+    /* ---------------- API ---------------- */
+    async function api(path, options = {}) {
+      const { _skip401 = false, headers = {}, ...rest } = options;
+      const finalHeaders = { ...headers };
+      if (authToken) finalHeaders['Authorization'] = 'Bearer ' + authToken;
+      const response = await fetch(API_BASE + path, { ...rest, headers: finalHeaders });
+      const text = await response.text();
+      let data = text;
+      try { data = JSON.parse(text); } catch (_) {}
+      if (response.status === 401 && !_skip401 && path !== '/api/login') {
+        showLogin();
+        throw new Error('未登录');
+      }
+      if (!response.ok) throw new Error((data && data.detail) || text || ('HTTP ' + response.status));
+      return typeof data === 'object' ? data : text;
+    }
+
+    function isAdminUser(u) {
+      return !!(u && (u.is_admin || u.role === 'admin'));
+    }
+    function showLogin() {
+      $('login-mask').style.display = 'flex';
+      $('login-error').textContent = '';
+    }
+    async function doLogin() {
+      const username = $('login-user').value.trim() || 'admin';
+      const password = $('login-pwd').value;
+      const errBox = $('login-error');
+      if (!password) { errBox.textContent = '请输入密码'; return; }
+      try {
+        const res = await api('/api/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password }),
+          _skip401: true,
+        });
+        authToken = res.token || '';
+        localStorage.setItem('visionlab-token', authToken);
+        currentUser = res;
+        $('login-pwd').value = '';
+        // 登录后按用户权限进入对应页面：管理员进管理后台，标注员进本标注页
+        if (isAdminUser(res)) { window.location.href = '/'; return; }
+        startPage();
+      } catch (e) {
+        errBox.textContent = parseErr(e) || '登录失败';
+      }
+    }
+    function logout() {
+      api('/api/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: authToken }), _skip401: true }).catch(() => {});
+      authToken = '';
+      localStorage.removeItem('visionlab-token');
+      window.location.reload();
+    }
+    function startPage() {
+      $('login-mask').style.display = 'none';
+      const uname = currentUser && currentUser.username ? currentUser.username : '';
+      $('user-chip').textContent = uname ? `${uname}（标注员）` : '';
+      loadAll();
+    }
+
+    /* ---------------- 基础数据 ---------------- */
+    async function loadCountries() {
+      let items = [{ code: 'CN', name: '中国' }];
+      let def = 'CN';
+      try {
+        const data = await api(`${LB_API}/countries`);
+        if (Array.isArray(data.items) && data.items.length) items = data.items;
+        def = data.default || 'CN';
+      } catch (err) { console.error(err); }
+      const sel = $('lb-country');
+      sel.innerHTML = '<option value="">全部国家</option>' + items.map((c) => `<option value="${esc(c.code)}">${esc(c.name)}（${esc(c.code)}）</option>`).join('');
+      sel.value = def;
+    }
+    async function loadClasses(kind) {
+      try {
+        const res = await api(`${LB_API}/classes?kind=${kind}`);
+        classes[kind] = res.classes || [];
+      } catch (err) { console.error(err); }
+    }
+    async function loadLabelers() {
+      try {
+        const data = await api(`${LB_API}/labelers`);
+        const items = Array.isArray(data.items) ? data.items : [];
+        ['lb-labeled-by', 'lb-rec-user'].forEach((id) => {
+          const sel = $(id);
+          if (!sel) return;
+          const cur = sel.value;
+          sel.innerHTML = '<option value="">全部标注人</option>' + items.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+          sel.value = items.includes(cur) ? cur : '';
+        });
+      } catch (err) { console.error(err); }
+    }
+    async function loadDevices() {
+      try {
+        const country = $('lb-country').value || '';
+        const q = country ? `&country=${encodeURIComponent(country)}` : '';
+        const data = await api(`${LB_API}/devices?kind=${lbState.kind}${q}`);
+        const items = data.items || [];
+        const sel = $('lb-device');
+        const cur = sel.value;
+        sel.innerHTML = ['<option value="">全部设备</option>'].concat(
+          items.map((d) => `<option value="${esc(d.device_id)}" ${d.device_id === cur ? 'selected' : ''}>${esc(`${d.device_id || '未知'}（${d.count}）`)}</option>`)
+        ).join('');
+        sel.value = cur;
+      } catch (err) { console.error(err); }
+    }
+
+    /* ---------------- 样本列表 ---------------- */
+    function renderCounts(counts) {
+      $('lb-counts').innerHTML = `
+        <span class="lb-chip">待标注<b>${counts.pending || 0}</b></span>
+        <span class="lb-chip">已标注<b>${counts.labeled || 0}</b></span>
+        <span class="lb-chip">已忽略<b>${counts.ignored || 0}</b></span>
+        <span class="lb-chip">总计<b>${counts.total || 0}</b></span>`;
+    }
+    function statusButtons(s) {
+      if (s.status === 'pending') return `<button class="btn" type="button" onclick="setStatus(${s.id},'ignore')">忽略</button>`;
+      if (s.status === 'ignored') return `<button class="btn" type="button" onclick="setStatus(${s.id},'pending')">退回待标注</button>`;
+      return `<button class="btn" type="button" onclick="setStatus(${s.id},'pending')">退回待标注</button><button class="btn" type="button" onclick="setStatus(${s.id},'ignore')">忽略</button>`;
+    }
+    function renderCard(s) {
+      const kind = s.kind || 'rec';
+      if (kind === 'det' || kind === 'pdet') return renderDetCard(s);
+      const colorOpts = ['<option value="">未知</option>'].concat(
+        LB_COLORS.map((c) => `<option value="${c}" ${s.correct_color === c ? 'selected' : ''}>${c}</option>`)
+      ).join('');
+      return `<div class="lb-card">
+        <div class="lb-thumb"><img src="${esc(lbAuth(`${s.image_url}?t=${s.id}`))}" alt="车牌样本" loading="lazy"></div>
+        <div class="lb-meta">
+          <div class="lb-meta-row"><span>#${s.id}</span><span class="lb-tag ${s.status}">${LB_STATUS_TEXT[s.status] || s.status}</span><span>预测：<b>${esc(s.pred_text || '-')}</b></span><span>置信：<b>${Number(s.pred_conf || 0).toFixed(2)}</b></span></div>
+          <div class="lb-meta-row"><span>来源：<b>${esc(s.source || '-')}</b></span><span>设备：<b>${esc(s.device_id || '未知')}</b></span></div>
+          <div class="lb-meta-row"><span>国家：<b>${esc(s.country || 'CN')}</b></span><span>${fmtTime(s.created_at)}</span></div>
+          ${labelerRow(s)}
+        </div>
+        <div class="lb-input-row">
+          <input type="text" id="lbtxt-${s.id}" maxlength="8" placeholder="正确车牌号" value="${esc(s.correct_text || '')}">
+          <select id="lbcol-${s.id}">${colorOpts}</select>
+        </div>
+        <div class="lb-card-actions">
+          <button class="btn primary" type="button" onclick="saveRecLabel(${s.id})">保存标注</button>
+          ${statusButtons(s)}
+        </div>
+      </div>`;
+    }
+    function renderDetCard(s) {
+      const isPdet = (s.kind || 'rec') === 'pdet';
+      const weak = s.extra && s.extra.weak != null ? s.extra.weak : '-';
+      const accepted = s.extra && s.extra.accepted != null ? s.extra.accepted : '-';
+      return `<div class="lb-card">
+        <div class="lb-det-view" id="lbview-${s.id}" oncontextmenu="return false">
+          <div class="lb-det-wrap" id="lbwrap-${s.id}">
+            <img src="${esc(lbAuth(`${s.image_url}?t=${s.id}`))}" alt="${isPdet ? '车牌检测样本' : '检测样本'}" draggable="false" onmousedown="detDown(event, ${s.id})">
+            <div class="lb-det-overlay" id="lbov-${s.id}"></div>
+          </div>
+          <div class="lb-zoom-bar" title="滚轮缩放 · 按住中键/右键拖动画面 · 左键拖拽画框；按住已有框左键可拖动位置，按住框的边/角可调整大小">
+            <span class="lb-zoom-pct" id="lbpct-${s.id}">100%</span>
+            <button type="button" onclick="zoomReset(${s.id})" title="恢复 100% 显示">重置</button>
+          </div>
+        </div>
+        <div class="lb-meta">
+          <div class="lb-meta-row"><span>#${s.id}</span><span class="lb-tag ${s.status}">${LB_STATUS_TEXT[s.status] || s.status}</span><span>弱检出：<b>${weak}</b></span>${isPdet ? '' : `<span>正式框：<b>${accepted}</b></span>`}</div>
+          <div class="lb-meta-row"><span>来源：<b>${esc(s.source || '-')}</b></span><span>设备：<b>${esc(s.device_id || '未知')}</b></span></div>
+          <div class="lb-meta-row"><span>国家：<b>${esc(s.country || 'CN')}</b></span><span>${fmtTime(s.created_at)}</span></div>
+          ${labelerRow(s)}
+        </div>
+        <div class="lb-box-list" id="lbboxes-${s.id}"></div>
+        <div class="lb-card-actions">
+          <button class="btn primary" type="button" onclick="saveDetLabel(${s.id})">保存标注</button>
+          ${statusButtons(s)}
+        </div>
+      </div>`;
+    }
+    function initDetState(s) {
+      const kind = s.kind || 'rec';
+      const isPdet = kind === 'pdet';
+      const serverBoxes = (s.boxes || []).map((b) => {
+        const box = { cls: b.cls, bbox: b.bbox.slice() };
+        if (isPdet) {
+          const [x, y, w, h] = b.bbox;
+          const q = Array.isArray(b.quad) && b.quad.length === 4 ? b.quad.map((p) => p.slice()) : null;
+          box.quad = q || [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        }
+        return box;
+      });
+      const cur = detState[s.id];
+      if (!cur) {
+        detState[s.id] = { kind, boxes: serverBoxes, sel: -1, dirty: false, lastCls: isPdet ? 'single' : lastCls, zoom: 1, panX: 0, panY: 0 };
+      } else if (!cur.dirty) {
+        cur.kind = kind;
+        cur.boxes = serverBoxes;
+        cur.sel = -1;
+      }
+    }
+    function renderBoxes(id) {
+      const st = detState[id];
+      if (!st) return;
+      const isPdet = st.kind === 'pdet';
+      const pool = isPdet ? classes.pdet : classes.det;
+      const clsList = pool.map((c) => c.name);
+      const ov = $('lbov-' + id);
+      if (ov) {
+        ov.innerHTML = st.boxes.map((b, i) => {
+          const [x, y, w, h] = b.bbox;
+          const selCls = st.sel === i ? 'sel' : '';
+          let quadHtml = '';
+          if (isPdet && b.quad && b.quad.length === 4) {
+            const pts = b.quad.map((p) => `${p[0] * 100},${p[1] * 100}`).join(' ');
+            quadHtml = `<svg class="lb-quad-svg" viewBox="0 0 100 100" preserveAspectRatio="none"><polygon class="lb-quad-poly ${selCls}" points="${pts}"></polygon></svg>`
+              + b.quad.map((p, k) => `<div class="lb-quad-pt ${selCls}" style="left:${p[0] * 100}%;top:${p[1] * 100}%" title="角点${k + 1}" onmousedown="quadPtDown(event, ${id}, ${i}, ${k})"></div>`).join('');
+          }
+          const edges = ['n', 's', 'e', 'w', 'nw', 'ne', 'se', 'sw'].map((edge) =>
+            `<div class="lb-edge ${edge}" onmousedown="resizeDown(event, ${id}, ${i}, '${edge}')"></div>`).join('');
+          return `<div class="lb-det-box ${selCls}" style="left:${x * 100}%;top:${y * 100}%;width:${w * 100}%;height:${h * 100}%" onmousedown="boxDown(event, ${id}, ${i})">${edges}<span class="lb-det-label">${esc(clsLabel(st.kind, b.cls))}</span></div>${quadHtml}`;
+        }).join('');
+      }
+      const list = $('lbboxes-' + id);
+      if (list) {
+        list.innerHTML = st.boxes.length ? st.boxes.map((b, i) => `<div class="lb-box-row ${st.sel === i ? 'sel' : ''}" onclick="selectBox(${id},${i})">
+          <span>${i + 1}</span>
+          <select onclick="event.stopPropagation()" onchange="boxCls(${id},${i},this.value)">
+            ${clsList.map((c) => `<option value="${esc(c)}" ${b.cls === c ? 'selected' : ''}>${esc(clsLabel(st.kind, c))}</option>`).join('')}
+          </select>
+          <button class="btn-link danger" type="button" onclick="event.stopPropagation();delBox(${id},${i})">删除</button>
+        </div>`).join('') : `<div class="lb-meta">${isPdet ? '左键拖拽画框，按住已有框可拖动位置、按住边/角可调整大小，拖动绿色角点校正车牌四角；滚轮放大，按住鼠标中键/右键拖动画面' : '左键拖拽画框，按住已有框可拖动位置、按住边/角可调整大小；滚轮放大，按住鼠标中键/右键拖动画面'}</div>`;
+      }
+    }
+
+    /* ---------------- 缩放 / 拖拽 / 画框 ---------------- */
+    let drag = null, quadDrag = null, boxDrag = null, boxResize = null, pan = null, spaceDown = false;
+
+    function viewState(id) {
+      const st = detState[id];
+      if (!st) return null;
+      if (st.zoom == null) { st.zoom = 1; st.panX = 0; st.panY = 0; }
+      return st;
+    }
+    function clampPan(st, vw, vh) {
+      st.panX = Math.min(0, Math.max(vw * (1 - st.zoom), st.panX));
+      st.panY = Math.min(0, Math.max(vh * (1 - st.zoom), st.panY));
+    }
+    function applyZoom(id) {
+      const st = viewState(id);
+      const wrap = $('lbwrap-' + id), view = $('lbview-' + id);
+      if (!st || !wrap || !view) return;
+      const z = st.zoom;
+      wrap.style.transform = (z !== 1 || st.panX || st.panY)
+        ? `translate(${st.panX}px, ${st.panY}px) scale(${z})` : '';
+      wrap.style.setProperty('--lb-zoom', String(z));
+      const pct = $('lbpct-' + id);
+      if (pct) pct.textContent = Math.round(z * 100) + '%';
+    }
+    function zoomReset(id) {
+      const st = viewState(id);
+      if (!st) return;
+      st.zoom = 1; st.panX = 0; st.panY = 0;
+      applyZoom(id);
+    }
+    function detWheel(e, id) {
+      const st = viewState(id), view = $('lbview-' + id);
+      if (!st || !view) return;
+      const oldZ = st.zoom;
+      const newZ = Math.max(1, Math.min(10, oldZ * Math.exp(-e.deltaY * 0.0015)));
+      if (Math.abs(newZ - oldZ) < 1e-4) {
+        if (oldZ > 1.001) e.preventDefault();
+        return;
+      }
+      e.preventDefault();
+      const vr = view.getBoundingClientRect();
+      const px = e.clientX - vr.left, py = e.clientY - vr.top;
+      const cx = (px - st.panX) / oldZ, cy = (py - st.panY) / oldZ;
+      st.zoom = newZ;
+      st.panX = px - cx * newZ;
+      st.panY = py - cy * newZ;
+      clampPan(st, view.clientWidth, view.clientHeight);
+      if (newZ <= 1.001) { st.panX = 0; st.panY = 0; }
+      applyZoom(id);
+    }
+    function canPan(e) {
+      return e.button === 1 || e.button === 2 || (e.button === 0 && spaceDown);
+    }
+    function startPan(e, id, boxIdx) {
+      const st = viewState(id), view = $('lbview-' + id);
+      if (!st || !view) return;
+      drag = null;
+      quadDrag = null;
+      boxDrag = null;
+      boxResize = null;
+      pan = { id, boxIdx, sx: e.clientX, sy: e.clientY, ox: st.panX, oy: st.panY, moved: false };
+      view.classList.add('panning');
+    }
+    function normPoint(e, id) {
+      const img = document.querySelector(`#lbwrap-${id} img`);
+      if (!img) return null;
+      const r = img.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      return [Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)), Math.max(0, Math.min(1, (e.clientY - r.top) / r.height))];
+    }
+    function updateTempBox() {
+      if (!drag) return;
+      const { id, x0, y0, x1, y1 } = drag;
+      const ov = $('lbov-' + id);
+      if (!ov) return;
+      let el = ov.querySelector('.lb-det-box.temp');
+      if (!el) { el = document.createElement('div'); el.className = 'lb-det-box temp'; ov.appendChild(el); }
+      el.style.left = `${Math.min(x0, x1) * 100}%`;
+      el.style.top = `${Math.min(y0, y1) * 100}%`;
+      el.style.width = `${Math.abs(x1 - x0) * 100}%`;
+      el.style.height = `${Math.abs(y1 - y0) * 100}%`;
+    }
+    function selectBox(id, i) {
+      const st = detState[id];
+      if (!st) return;
+      st.sel = i;
+      renderBoxes(id);
+    }
+    function boxCls(id, i, cls) {
+      const st = detState[id];
+      if (!st || !st.boxes[i]) return;
+      st.boxes[i].cls = cls;
+      st.dirty = true;
+      st.lastCls = cls;
+      if (st.kind !== 'pdet') lastCls = cls;
+      renderBoxes(id);
+    }
+    function delBox(id, i) {
+      const st = detState[id];
+      if (!st) return;
+      st.boxes.splice(i, 1);
+      st.sel = -1;
+      st.dirty = true;
+      renderBoxes(id);
+    }
+    function boxDown(e, id, i) {
+      e.stopPropagation();
+      e.preventDefault();
+      const st = viewState(id);
+      if (!st) return;
+      if (canPan(e)) { startPan(e, id, e.button === 0 ? i : -1); return; }
+      if (e.button !== 0) return;
+      const p = normPoint(e, id);
+      if (!p) return;
+      const box = st.boxes[i];
+      if (!box) return;
+      st.sel = i;
+      drag = null;
+      quadDrag = null;
+      boxResize = null;
+      pan = null;
+      // 左键按住已有标注框：拖动移动整个框（含车牌四角）；未拖动则松开时保持选中
+      boxDrag = {
+        id, i, sx: p[0], sy: p[1], px: e.clientX, py: e.clientY,
+        bbox: box.bbox.slice(),
+        quad: Array.isArray(box.quad) ? box.quad.map((q) => q.slice()) : null,
+        moved: false,
+      };
+      renderBoxes(id);
+    }
+    function resizeDown(e, id, i, edge) {
+      e.stopPropagation();
+      e.preventDefault();
+      const st = viewState(id);
+      if (!st) return;
+      if (canPan(e)) { startPan(e, id, -1); return; }
+      if (e.button !== 0) return;
+      const p = normPoint(e, id);
+      const box = st.boxes[i];
+      if (!p || !box) return;
+      st.sel = i;
+      drag = null;
+      quadDrag = null;
+      boxDrag = null;
+      pan = null;
+      // 左键按住框的边/角：拖动调整对应边的大小（四角随框等比缩放）
+      boxResize = {
+        id, i, edge, sx: p[0], sy: p[1], px: e.clientX, py: e.clientY,
+        bbox: box.bbox.slice(),
+        quad: Array.isArray(box.quad) ? box.quad.map((q) => q.slice()) : null,
+        moved: false,
+      };
+      renderBoxes(id);
+    }
+    function quadPtDown(e, id, i, k) {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      e.preventDefault();
+      const st = detState[id];
+      if (!st || !st.boxes[i] || !st.boxes[i].quad) return;
+      st.sel = i;
+      drag = null;
+      boxDrag = null;
+      boxResize = null;
+      quadDrag = { id, i, k };
+      renderBoxes(id);
+    }
+    function detDown(e, id) {
+      const st = viewState(id);
+      if (!st) return;
+      if (canPan(e)) { e.preventDefault(); startPan(e, id, -1); return; }
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const p = normPoint(e, id);
+      if (!p) return;
+      quadDrag = null;
+      boxDrag = null;
+      boxResize = null;
+      pan = null;
+      drag = { id, x0: p[0], y0: p[1], x1: p[0], y1: p[1] };
+      st.sel = -1;
+      renderBoxes(id);
+      updateTempBox();
+    }
+    window.addEventListener('mousemove', (e) => {
+      if (pan) {
+        const st = viewState(pan.id), view = $('lbview-' + pan.id);
+        if (!st || !view) { pan = null; return; }
+        const dx = e.clientX - pan.sx, dy = e.clientY - pan.sy;
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) pan.moved = true;
+        if (pan.moved) {
+          st.panX = pan.ox + dx;
+          st.panY = pan.oy + dy;
+          clampPan(st, view.clientWidth, view.clientHeight);
+          applyZoom(pan.id);
+        }
+        return;
+      }
+      if (boxResize) {
+        const { id, i, edge } = boxResize;
+        const st = detState[id];
+        const p = normPoint(e, id);
+        if (!st || !p || !st.boxes[i]) return;
+        if (!boxResize.moved) {
+          if (Math.abs(e.clientX - boxResize.px) <= 2 && Math.abs(e.clientY - boxResize.py) <= 2) return;
+          boxResize.moved = true;
+        }
+        const dx = p[0] - boxResize.sx, dy = p[1] - boxResize.sy;
+        const [ox, oy, ow, oh] = boxResize.bbox;
+        let x0 = ox, y0 = oy, x1 = ox + ow, y1 = oy + oh;
+        const MIN = 0.01;
+        if (edge.includes('w')) x0 = Math.max(0, Math.min(x1 - MIN, ox + dx));
+        if (edge.includes('e')) x1 = Math.min(1, Math.max(x0 + MIN, ox + ow + dx));
+        if (edge.includes('n')) y0 = Math.max(0, Math.min(y1 - MIN, oy + dy));
+        if (edge.includes('s')) y1 = Math.min(1, Math.max(y0 + MIN, oy + oh + dy));
+        const box = st.boxes[i];
+        box.bbox = [x0, y0, x1 - x0, y1 - y0].map((v) => Number(v.toFixed(5)));
+        if (box.quad && boxResize.quad && box.quad.length === 4) {
+          const sx = (x1 - x0) / Math.max(ow, 1e-6), sy = (y1 - y0) / Math.max(oh, 1e-6);
+          box.quad = boxResize.quad.map((q) => [
+            Number(Math.min(1, Math.max(0, x0 + (q[0] - ox) * sx)).toFixed(5)),
+            Number(Math.min(1, Math.max(0, y0 + (q[1] - oy) * sy)).toFixed(5)),
+          ]);
+        }
+        st.dirty = true;
+        renderBoxes(id);
+        return;
+      }
+      if (boxDrag) {
+        const { id, i } = boxDrag;
+        const st = detState[id];
+        const p = normPoint(e, id);
+        if (!st || !p || !st.boxes[i]) return;
+        if (!boxDrag.moved) {
+          if (Math.abs(e.clientX - boxDrag.px) <= 2 && Math.abs(e.clientY - boxDrag.py) <= 2) return;
+          boxDrag.moved = true;
+        }
+        const dx = p[0] - boxDrag.sx, dy = p[1] - boxDrag.sy;
+        const [ox, oy, ow, oh] = boxDrag.bbox;
+        const nx = Math.min(1 - ow, Math.max(0, ox + dx));
+        const ny = Math.min(1 - oh, Math.max(0, oy + dy));
+        const adx = nx - ox, ady = ny - oy;
+        const box = st.boxes[i];
+        box.bbox = [nx, ny, ow, oh].map((v) => Number(v.toFixed(5)));
+        if (box.quad && boxDrag.quad && box.quad.length === 4) {
+          box.quad = boxDrag.quad.map((q) => [
+            Number(Math.min(1, Math.max(0, q[0] + adx)).toFixed(5)),
+            Number(Math.min(1, Math.max(0, q[1] + ady)).toFixed(5)),
+          ]);
+        }
+        st.dirty = true;
+        renderBoxes(id);
+        return;
+      }
+      if (quadDrag) {
+        const { id, i, k } = quadDrag;
+        const st = detState[id];
+        const p = normPoint(e, id);
+        if (!st || !p || !st.boxes[i] || !st.boxes[i].quad) return;
+        const box = st.boxes[i];
+        box.quad[k] = [Number(p[0].toFixed(5)), Number(p[1].toFixed(5))];
+        const xs = box.quad.map((q) => q[0]), ys = box.quad.map((q) => q[1]);
+        const x0 = Math.max(0, Math.min(...xs)), y0 = Math.max(0, Math.min(...ys));
+        const x1 = Math.min(1, Math.max(...xs)), y1 = Math.min(1, Math.max(...ys));
+        box.bbox = [x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0)].map((v) => Number(v.toFixed(5)));
+        st.dirty = true;
+        renderBoxes(id);
+        return;
+      }
+      if (!drag) return;
+      const p = normPoint(e, drag.id);
+      if (!p) return;
+      drag.x1 = p[0];
+      drag.y1 = p[1];
+      updateTempBox();
+    });
+    window.addEventListener('mouseup', () => {
+      if (pan) {
+        const { id, boxIdx, moved } = pan;
+        pan = null;
+        const view = $('lbview-' + id);
+        if (view) view.classList.remove('panning');
+        if (!moved && boxIdx >= 0) {
+          const st = viewState(id);
+          if (st) { st.sel = boxIdx; quadDrag = null; renderBoxes(id); }
+        }
+        return;
+      }
+      if (boxResize) {
+        const { id, i, moved } = boxResize;
+        boxResize = null;
+        const st = detState[id];
+        if (st) {
+          st.sel = i;
+          if (moved) st.dirty = true;
+          renderBoxes(id);
+        }
+        return;
+      }
+      if (boxDrag) {
+        const { id, i, moved } = boxDrag;
+        boxDrag = null;
+        const st = detState[id];
+        if (st) {
+          st.sel = i;
+          if (moved) st.dirty = true;
+          renderBoxes(id);
+        }
+        return;
+      }
+      if (quadDrag) { quadDrag = null; return; }
+      if (!drag) return;
+      const { id, x0, y0, x1, y1 } = drag;
+      drag = null;
+      const x = Math.min(x0, x1), y = Math.min(y0, y1);
+      const w = Math.abs(x1 - x0), h = Math.abs(y1 - y0);
+      const st = detState[id];
+      if (!st) return;
+      if (w > 0.005 && h > 0.005) {
+        const bbox = [x, y, w, h].map((v) => Number(v.toFixed(5)));
+        const box = { cls: st.lastCls || (st.kind === 'pdet' ? 'single' : lastCls), bbox };
+        if (st.kind === 'pdet') {
+          box.quad = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map((p) => p.map((v) => Number(v.toFixed(5))));
+        }
+        st.boxes.push(box);
+        st.sel = st.boxes.length - 1;
+        st.dirty = true;
+      }
+      renderBoxes(id);
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.code !== 'Space') return;
+      const t = e.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+      spaceDown = true;
+    });
+    window.addEventListener('keyup', (e) => { if (e.code === 'Space') spaceDown = false; });
+    window.addEventListener('blur', () => { spaceDown = false; boxDrag = null; boxResize = null; quadDrag = null; drag = null; });
+
+    /* ---------------- 保存 / 状态 ---------------- */
+    async function saveRecLabel(id) {
+      const text = ($('lbtxt-' + id).value || '').trim().toUpperCase();
+      const color = $('lbcol-' + id).value;
+      if (!text) { showToast('请输入车牌号'); return; }
+      try {
+        await api(`${LB_API}/samples/${id}/label`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ correct_text: text, correct_color: color })
+        });
+        showToast(`#${id} 已保存`);
+        loadSamples();
+      } catch (err) {
+        showToast('保存失败：' + parseErr(err));
+      }
+    }
+    async function saveDetLabel(id) {
+      const st = detState[id];
+      if (!st) return;
+      const isPdet = st.kind === 'pdet';
+      const boxes = st.boxes.map((b) => {
+        const item = { cls: b.cls, bbox: b.bbox.map((v) => Number(Number(v).toFixed(5))) };
+        if (isPdet) {
+          const [x, y, w, h] = b.bbox;
+          const q = b.quad && b.quad.length === 4 ? b.quad : [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+          item.quad = q.map((p) => [Number(Number(p[0]).toFixed(5)), Number(Number(p[1]).toFixed(5))]);
+        }
+        return item;
+      });
+      try {
+        await api(`${LB_API}/samples/${id}/label`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ boxes })
+        });
+        delete detState[id];
+        showToast(`#${id} 已保存（${boxes.length} 个框）`);
+        loadSamples();
+      } catch (err) {
+        showToast('保存失败：' + parseErr(err));
+      }
+    }
+    async function setStatus(id, action) {
+      try {
+        await api(`${LB_API}/samples/${id}/${action}`, { method: 'POST' });
+        delete detState[id];
+        loadSamples();
+      } catch (err) {
+        showToast('操作失败：' + parseErr(err));
+      }
+    }
+
+    async function loadSamples(reset = true) {
+      const status = lbState.tab === 'pending' ? 'pending' : lbState.tab === 'labeled' ? 'labeled' : 'ignored';
+      const dev = $('lb-device').value || '';
+      const country = $('lb-country').value || '';
+      const labeledBy = $('lb-labeled-by') ? $('lb-labeled-by').value : '';
+      const tsFrom = dateTs('lb-date-from', false);
+      const tsTo = dateTs('lb-date-to', true);
+      const offset = reset ? 0 : lbState.offset;
+      const limit = lbState.limit;
+      const q = `status=${status}&limit=${limit}&offset=${offset}&kind=${lbState.kind}`
+        + (dev ? `&device_id=${encodeURIComponent(dev)}` : '')
+        + (country ? `&country=${encodeURIComponent(country)}` : '')
+        + (labeledBy ? `&labeled_by=${encodeURIComponent(labeledBy)}` : '')
+        + (tsFrom != null ? `&ts_from=${tsFrom}` : '')
+        + (tsTo != null ? `&ts_to=${tsTo}` : '');
+      try {
+        const data = await api(`${LB_API}/samples?${q}`);
+        lbState.lastCounts = data.counts || {};
+        renderCounts(data.counts || {});
+        const items = data.items || [];
+        lbState.offset = offset + items.length;
+        const grid = $('lb-sample-grid');
+        const html = items.map(renderCard).join('');
+        if (reset) grid.innerHTML = html; else grid.insertAdjacentHTML('beforeend', html);
+        items.forEach((s) => {
+          const kind = s.kind || 'rec';
+          if (kind === 'det' || kind === 'pdet') {
+            initDetState(s);
+            renderBoxes(s.id);
+            applyZoom(s.id);
+            const view = $('lbview-' + s.id);
+            if (view) view.addEventListener('wheel', (e) => detWheel(e, s.id), { passive: false });
+          }
+        });
+        $('lb-sample-empty').style.display = (reset && !items.length) ? 'block' : 'none';
+        $('lb-loadmore-btn').style.display = items.length >= limit ? '' : 'none';
+      } catch (err) {
+        showToast('加载样本失败：' + parseErr(err));
+      }
+    }
+
+    /* ---------------- 标注记录 ---------------- */
+    function actionText(action) {
+      return ({ label: '标注', ignore: '忽略', pending: '退回待标注' })[action] || action || '-';
+    }
+    async function loadRecords(append = false) {
+      if (!append) { lbState.recOffset = 0; lbState.recItems = []; }
+      const kind = $('lb-rec-kind') ? $('lb-rec-kind').value : '';
+      const action = $('lb-rec-action') ? $('lb-rec-action').value : '';
+      const user = $('lb-rec-user') ? $('lb-rec-user').value : '';
+      const tsFrom = dateTs('lb-rec-from', false);
+      const tsTo = dateTs('lb-rec-to', true);
+      let q = `limit=${lbState.recLimit}&offset=${lbState.recOffset}`;
+      if (kind) q += `&kind=${encodeURIComponent(kind)}`;
+      if (action) q += `&action=${encodeURIComponent(action)}`;
+      if (user) q += `&username=${encodeURIComponent(user)}`;
+      if (tsFrom != null) q += `&ts_from=${tsFrom}`;
+      if (tsTo != null) q += `&ts_to=${tsTo}`;
+      try {
+        const data = await api(`${LB_API}/records?${q}`);
+        const items = data.items || [];
+        lbState.recItems = append ? lbState.recItems.concat(items) : items;
+        lbState.recOffset = lbState.recItems.length;
+        renderRecords(Number(data.total || 0));
+      } catch (err) {
+        showToast('加载标注记录失败：' + parseErr(err));
+      }
+    }
+    function renderRecords(total) {
+      const body = $('lb-rec-body');
+      if (!body) return;
+      const items = lbState.recItems || [];
+      $('lb-rec-summary').innerHTML = `共 <b>${total}</b> 条标注记录`;
+      body.innerHTML = items.length ? items.map((r) => `<tr>
+        <td style="white-space:nowrap">${fmtTime(r.created_at)}</td>
+        <td>#${r.sample_id}</td>
+        <td>${esc(LB_KIND_TEXT[r.kind] || r.kind || '-')}</td>
+        <td>${esc(actionText(r.action))}</td>
+        <td><b>${esc(r.username || '-')}</b></td>
+        <td style="font-size:12px">${esc(r.detail || '-')}</td>
+        <td>${esc(r.device_id || '-')}</td>
+        <td>${esc(r.country || 'CN')}</td>
+      </tr>`).join('') : `<tr><td colspan="8" style="color:var(--muted)">暂无标注记录</td></tr>`;
+      $('lb-rec-more').style.display = items.length < total ? '' : 'none';
+    }
+
+    /* ---------------- 初始化与事件 ---------------- */
+    async function loadAll() {
+      await loadCountries();
+      await Promise.all([loadClasses('det'), loadClasses('pdet')]);
+      loadLabelers();
+      loadDevices();
+      loadSamples();
+    }
+    $('login-btn').addEventListener('click', doLogin);
+    $('login-user').addEventListener('keydown', (e) => { if (e.key === 'Enter') doLogin(); });
+    $('login-pwd').addEventListener('keydown', (e) => { if (e.key === 'Enter') doLogin(); });
+    $('logout-btn').addEventListener('click', logout);
+    $('refresh-btn').addEventListener('click', () => {
+      loadLabelers();
+      if (lbState.tab === 'records') loadRecords();
+      else { loadDevices(); loadSamples(); }
+    });
+
+    (function initEvents() {
+      const tabs = document.querySelectorAll('.lb-tab');
+      tabs.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          tabs.forEach((b) => b.classList.remove('on'));
+          btn.classList.add('on');
+          lbState.tab = btn.dataset.lbtab;
+          const isRec = lbState.tab === 'records';
+          $('panel-samples').style.display = isRec ? 'none' : '';
+          $('panel-records').style.display = isRec ? '' : 'none';
+          drag = null; quadDrag = null; boxDrag = null; boxResize = null; pan = null;
+          if (isRec) { loadLabelers(); loadRecords(); }
+          else { lbState.offset = 0; loadDevices(); loadSamples(); }
+        });
+      });
+      $('lb-kind').addEventListener('change', () => {
+        lbState.kind = $('lb-kind').value;
+        drag = null; quadDrag = null; boxDrag = null; boxResize = null;
+        for (const k in detState) delete detState[k];
+        loadDevices();
+        loadSamples();
+      });
+      $('lb-country').addEventListener('change', () => {
+        drag = null; quadDrag = null; boxDrag = null; boxResize = null;
+        for (const k in detState) delete detState[k];
+        loadDevices();
+        loadSamples();
+      });
+      $('lb-device').addEventListener('change', () => loadSamples());
+      ['lb-labeled-by', 'lb-date-from', 'lb-date-to'].forEach((id) => {
+        const el = $(id);
+        if (el) el.addEventListener('change', () => loadSamples());
+      });
+      ['lb-rec-kind', 'lb-rec-action', 'lb-rec-user', 'lb-rec-from', 'lb-rec-to'].forEach((id) => {
+        const el = $(id);
+        if (el) el.addEventListener('change', () => loadRecords());
+      });
+      $('lb-rec-query').addEventListener('click', () => { loadLabelers(); loadRecords(); });
+      $('lb-rec-more').addEventListener('click', () => loadRecords(true));
+      $('lb-loadmore-btn').addEventListener('click', () => loadSamples(false));
+    })();
+
+    (async function bootstrap() {
+      if (!authToken) { showLogin(); return; }
+      try {
+        currentUser = await api('/api/auth/me');
+        // 管理员从标注页进入时自动回到管理后台；标注员留在标注页
+        if (isAdminUser(currentUser)) { window.location.href = '/'; return; }
+        startPage();
+      } catch (e) {
+        if ((e && e.message) === '未登录') return;
+        showLogin();
+      }
+    })();
+  </script>
+</body>
+</html>

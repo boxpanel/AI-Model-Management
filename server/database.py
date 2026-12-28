@@ -72,6 +72,7 @@ class Database:
                     username TEXT NOT NULL UNIQUE,
                     password_hash TEXT NOT NULL,
                     is_admin INTEGER NOT NULL DEFAULT 0,
+                    role TEXT NOT NULL DEFAULT 'labeler',
                     created_at TEXT NOT NULL
                 );
                 """
@@ -81,6 +82,14 @@ class Database:
                 conn.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
             except Exception:
                 pass
+            try:
+                # 旧库迁移：补充 role 列（admin=管理员 / labeler=标注员，仅可做图片标注）
+                conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'labeler'")
+            except Exception:
+                pass
+            # 同步 is_admin 与 role
+            conn.execute("UPDATE users SET role = 'admin' WHERE is_admin = 1 AND role != 'admin'")
+            conn.execute("UPDATE users SET is_admin = CASE WHEN role = 'admin' THEN 1 ELSE 0 END")
             # 兼容旧库：若没有任何超级管理员，将最早创建的用户设为超级管理员
             row = conn.execute("SELECT COUNT(*) AS c FROM users WHERE is_admin = 1").fetchone()
             if row and int(row["c"]) == 0:
@@ -240,19 +249,33 @@ class Database:
             row = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()
             return int(row["c"])
 
-    def create_user(self, username: str, password_hash: str, is_admin: bool = False) -> None:
+    def create_user(self, username: str, password_hash: str, is_admin: bool = False,
+                    role: str | None = None) -> None:
         user_id = uuid.uuid4().hex[:12]
         now = _utc_now()
+        role = (role or ("admin" if is_admin else "labeler")).strip()
+        if role not in ("admin", "labeler"):
+            role = "labeler"
         with self._lock, self._connect() as conn:
             conn.execute(
-                "INSERT INTO users(id, username, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?)",
-                (user_id, username, password_hash, 1 if is_admin else 0, now),
+                "INSERT INTO users(id, username, password_hash, is_admin, role, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (user_id, username, password_hash, 1 if role == "admin" else 0, role, now),
             )
             conn.commit()
 
     def update_password(self, username: str, password_hash: str) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("UPDATE users SET password_hash = ? WHERE username = ?", (password_hash, username))
+            conn.commit()
+
+    def update_user_role(self, username: str, role: str) -> None:
+        if role not in ("admin", "labeler"):
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET role = ?, is_admin = ? WHERE username = ?",
+                (role, 1 if role == "admin" else 0, username),
+            )
             conn.commit()
 
     def get_users(self) -> list[dict[str, Any]]:

@@ -49,8 +49,8 @@
     .running-banner { display:none; }
     .hardware-card { margin-bottom:21px; }.hardware-title { display:flex; align-items:center; justify-content:space-between; margin-bottom:17px; gap:14px; }.hardware-title .text-small { color:var(--muted); }.hardware-actions { display:flex; align-items:center; justify-content:flex-end; gap:9px; flex-wrap:wrap; }.gauges { display:grid; grid-template-columns:repeat(3,1fr); gap:22px; }.gauge { display:grid; grid-template-columns:88px 1fr; align-items:center; gap:13px; min-width:0; }.dial { --value:0; width:84px; height:84px; display:grid; place-items:center; border-radius:50%; background:conic-gradient(#315eea calc(var(--value) * 1%), #e9eef8 0); position:relative; }.dial::after { content:""; position:absolute; inset:8px; border-radius:50%; background:#fff; }.dial b { position:relative; z-index:1; font-size:17px; }.gauge h3 { margin:0 0 5px; font-size:14px; }.gauge p { margin:0; color:var(--muted); font-size:12px; line-height:1.55; }.gauge .gauge-value { display:block; margin-top:4px; color:#43516a; font-size:12px; }
     .environment-controls { display:flex; align-items:center; gap:9px; flex-wrap:wrap; justify-content:flex-end; }.dashboard-model-select { display:flex; align-items:center; gap:7px; color:#526078; font-size:13px; }.dashboard-model-select select { width:auto; min-width:105px; height:36px; }
-    /* 全局状态栏：模型版本 + 环境状态，固定在页面右上角，所有页面可见 */
-    .global-bar { position:sticky; top:0; z-index:6; display:flex; justify-content:flex-end; align-items:center; gap:9px; flex-wrap:wrap; margin:0 0 14px; padding:2px 0 10px; background:var(--bg); }
+    /* 全局状态栏：模型版本 + 环境状态，位于页面右上角，随页面滚动 */
+    .global-bar { display:flex; justify-content:flex-end; align-items:center; gap:9px; flex-wrap:wrap; margin:0 0 14px; padding:2px 0 10px; background:var(--bg); }
     .progress-card { margin-bottom:21px; }.progress-title { display:flex; justify-content:space-between; font-size:14px; margin-bottom:14px; }.bar { height:9px; overflow:hidden; border-radius:8px; background:#e9eef8; }.bar div { width:0%; height:100%; border-radius:inherit; background:linear-gradient(90deg,#315eea,#6e8ffc); transition:width .5s; }.progress-foot { display:flex; justify-content:space-between; color:var(--muted); font-size:12px; margin-top:10px; }
     .training-grid { display:grid; grid-template-columns:minmax(0,1.4fr) minmax(270px,.82fr); gap:21px; }.chart-box { padding-bottom:16px; }.chart-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; }.legend { display:flex; gap:12px; color:var(--muted); font-size:12px; }.legend i { display:inline-block; width:8px; height:8px; border-radius:50%; background:#315eea; margin-right:4px; }.legend i.val { background:#e69a37; }.chart { height:230px; width:100%; display:block; }.axis { stroke:#e3e8f1; stroke-width:1; }.line-train { fill:none; stroke:#315eea; stroke-width:3; stroke-linecap:round; stroke-linejoin:round; }.line-val { fill:none; stroke:#e69a37; stroke-width:3; stroke-linecap:round; stroke-linejoin:round; }.chart-label { fill:#8792a8; font-size:11px; }
     .logs { height:303px; overflow:auto; padding:0; background:#121d33; color:#c5d2ee; font-family:Consolas,monospace; font-size:12px; line-height:1.85; }.logs h2 { position:sticky; top:0; padding:17px 18px 11px; margin:0; font-family:"Microsoft YaHei",sans-serif; font-size:15px; background:#121d33; color:#fff; }.log-content { padding:0 18px 16px; }.log-ok { color:#68d3a8; }.log-info { color:#8eafea; }.log-row { border-bottom:1px solid rgba(255,255,255,.06); padding:2px 0; }.stop { color:#bd4c55; border-color:#f0ccd0; }.stop:hover { background:#fff6f6; }
@@ -64,6 +64,7 @@
     .lb-toolbar { display:flex; flex-wrap:wrap; gap:16px; align-items:flex-end; margin-bottom:16px; }
     .lb-toolbar label { margin-bottom:6px; }
     .lb-toolbar select { width:auto; min-width:150px; height:36px; }
+    .lb-toolbar input[type="date"] { width:auto; height:36px; }
     .lb-tabs { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:18px; }
     .lb-tab { padding:8px 16px; border:1px solid #dce2ed; border-radius:8px; background:#fff; color:#526078; font-size:13px; cursor:pointer; transition:.15s; }
     .lb-tab:hover { border-color:#b9c8ee; }
@@ -72,21 +73,48 @@
     .lb-chip { display:inline-flex; align-items:center; gap:6px; padding:5px 12px; border-radius:999px; background:#f4f7fc; border:1px solid var(--line); color:var(--muted); font-size:12px; }
     .lb-chip b { color:var(--ink); font-weight:600; }
     .lb-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:14px; }
-    .lb-card { border:1px solid var(--line); border-radius:12px; background:#fff; padding:12px; display:flex; flex-direction:column; gap:9px; }
+    .lb-card { border:1px solid var(--line); border-radius:12px; background:#fff; padding:12px; display:flex; flex-direction:column; gap:9px; position:relative; }
+    .lb-pick { position:absolute; top:8px; left:8px; z-index:6; display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px; border-radius:6px; background:rgba(255,255,255,.94); border:1px solid #cfd8e8; box-shadow:0 1px 4px rgba(22,35,62,.14); cursor:pointer; }
+    .lb-pick input { width:15px; height:15px; margin:0; cursor:pointer; accent-color:var(--brand); }
+    .lb-bulk { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
+    .lb-bulk label { display:inline-flex; align-items:center; gap:6px; font-size:13px; color:#43516a; cursor:pointer; }
+    .lb-bulk input[type=checkbox] { width:15px; height:15px; accent-color:var(--brand); }
+    .lb-bulk .btn { height:32px; padding:0 12px; font-size:12px; }
+    .btn.danger { color:#bd4c55; border-color:#f0ccd0; background:#fff; }
+    .btn.danger:hover:not(:disabled) { background:#fff6f6; border-color:#e6a8ae; }
+    .btn.danger.solid { border-color:#c44e58; background:#c44e58; color:#fff; }
+    .btn.danger.solid:hover:not(:disabled) { background:#b0424b; border-color:#b0424b; }
     .lb-thumb { position:relative; }
     .lb-thumb img { width:100%; height:120px; object-fit:contain; background:#f4f6fb; border-radius:8px; display:block; }
-    .lb-det-wrap { position:relative; width:100%; user-select:none; }
-    .lb-det-wrap img { width:100%; height:auto; display:block; border-radius:8px; cursor:crosshair; background:#f4f6fb; }
+    .lb-det-view { position:relative; width:100%; overflow:hidden; border-radius:8px; background:#f4f6fb; cursor:crosshair; user-select:none; }
+    .lb-det-view.panning { cursor:grabbing; }
+    .lb-det-wrap { position:relative; width:100%; user-select:none; transform-origin:0 0; --lb-zoom:1; }
+    .lb-det-wrap img { width:100%; height:auto; display:block; border-radius:8px; cursor:inherit; background:#f4f6fb; }
     .lb-det-overlay { position:absolute; inset:0; pointer-events:none; }
-    .lb-det-box { position:absolute; border:2px solid var(--brand); background:rgba(49,94,234,.12); pointer-events:auto; cursor:pointer; z-index:1; }
+    .lb-det-box { position:absolute; border:calc(2px / var(--lb-zoom, 1)) solid var(--brand); background:rgba(49,94,234,.12); pointer-events:auto; cursor:move; z-index:1; }
+    .lb-det-view.panning .lb-det-box { cursor:grabbing; }
     .lb-det-box.sel { border-color:#e69a37; background:rgba(230,154,55,.18); }
     .lb-det-box.temp { border-style:dashed; border-color:#1a9a71; background:rgba(26,154,113,.10); pointer-events:none; }
+    .lb-edge { position:absolute; z-index:2; }
+    .lb-edge.n { left:0; right:0; top:calc(-4px / var(--lb-zoom, 1)); height:calc(8px / var(--lb-zoom, 1)); cursor:ns-resize; }
+    .lb-edge.s { left:0; right:0; bottom:calc(-4px / var(--lb-zoom, 1)); height:calc(8px / var(--lb-zoom, 1)); cursor:ns-resize; }
+    .lb-edge.w { top:0; bottom:0; left:calc(-4px / var(--lb-zoom, 1)); width:calc(8px / var(--lb-zoom, 1)); cursor:ew-resize; }
+    .lb-edge.e { top:0; bottom:0; right:calc(-4px / var(--lb-zoom, 1)); width:calc(8px / var(--lb-zoom, 1)); cursor:ew-resize; }
+    .lb-edge.nw, .lb-edge.ne, .lb-edge.se, .lb-edge.sw { width:calc(12px / var(--lb-zoom, 1)); height:calc(12px / var(--lb-zoom, 1)); z-index:3; }
+    .lb-edge.nw { left:calc(-6px / var(--lb-zoom, 1)); top:calc(-6px / var(--lb-zoom, 1)); cursor:nwse-resize; }
+    .lb-edge.ne { right:calc(-6px / var(--lb-zoom, 1)); top:calc(-6px / var(--lb-zoom, 1)); cursor:nesw-resize; }
+    .lb-edge.se { right:calc(-6px / var(--lb-zoom, 1)); bottom:calc(-6px / var(--lb-zoom, 1)); cursor:nwse-resize; }
+    .lb-edge.sw { left:calc(-6px / var(--lb-zoom, 1)); bottom:calc(-6px / var(--lb-zoom, 1)); cursor:nesw-resize; }
     .lb-quad-svg { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:2; overflow:visible; }
     .lb-quad-poly { fill:rgba(49,94,234,.10); stroke:var(--brand); stroke-width:2; vector-effect:non-scaling-stroke; }
     .lb-quad-poly.sel { fill:rgba(230,154,55,.16); stroke:#e69a37; }
-    .lb-quad-pt { position:absolute; width:12px; height:12px; margin:-6px 0 0 -6px; border-radius:50%; background:#1a9a71; border:2px solid #fff; box-shadow:0 1px 4px rgba(0,0,0,.3); pointer-events:auto; cursor:grab; z-index:3; }
+    .lb-quad-pt { position:absolute; width:calc(12px / var(--lb-zoom, 1)); height:calc(12px / var(--lb-zoom, 1)); margin:calc(-6px / var(--lb-zoom, 1)) 0 0 calc(-6px / var(--lb-zoom, 1)); border-radius:50%; background:#1a9a71; border:calc(2px / var(--lb-zoom, 1)) solid #fff; box-shadow:0 1px 4px rgba(0,0,0,.3); pointer-events:auto; cursor:grab; z-index:3; }
     .lb-quad-pt.sel { background:#e69a37; }
-    .lb-det-label { position:absolute; left:-2px; top:-17px; background:rgba(22,35,62,.86); color:#fff; font-size:11px; padding:0 5px; border-radius:4px; white-space:nowrap; }
+    .lb-det-label { position:absolute; left:0; bottom:calc(100% + 2px / var(--lb-zoom, 1)); transform:scale(calc(1 / var(--lb-zoom, 1))); transform-origin:left bottom; background:rgba(22,35,62,.86); color:#fff; font-size:11px; padding:0 5px; border-radius:4px; white-space:nowrap; }
+    .lb-zoom-bar { position:absolute; top:6px; right:6px; z-index:5; display:flex; align-items:center; gap:3px; padding:3px 4px; border-radius:8px; background:rgba(22,35,62,.78); color:#fff; font-size:11px; user-select:none; }
+    .lb-zoom-bar button { border:0; border-radius:5px; padding:3px 7px; background:rgba(255,255,255,.14); color:#e8eefc; font:inherit; cursor:pointer; }
+    .lb-zoom-bar button:hover { background:rgba(255,255,255,.28); }
+    .lb-zoom-pct { min-width:36px; text-align:center; }
     .lb-box-list { display:flex; flex-direction:column; gap:5px; max-height:132px; overflow:auto; }
     .lb-box-row { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); padding:2px 4px; border-radius:5px; }
     .lb-box-row.sel { background:#fff6e8; color:var(--ink); }
@@ -114,6 +142,9 @@
     .lb-form input, .lb-form select { width:122px; height:36px; }.lb-form .device-chip { margin-bottom:0; }.lb-form .device-chip input { width:15px; height:15px; }
     .lb-form input.wide { width:200px; }
     .lb-loadmore { display:flex; justify-content:center; margin-top:16px; }
+    /* 标注员（非管理员）：仅开放云端管理的图片标注，隐藏训练/模型/系统入口 */
+    body.role-labeler .nav-item:not([data-view="label"]), body.role-labeler .side-label, body.role-labeler .global-bar, body.role-labeler .help { display:none !important; }
+    body.role-labeler .view:not([data-view="label"]) { display:none !important; }
     .login-mask { position:fixed; inset:0; z-index:100; display:flex; align-items:center; justify-content:center; background:linear-gradient(135deg,#0f172a,#1e2a4a); }.login-box { width:min(360px,90vw); background:#fff; border-radius:16px; padding:38px 34px; box-shadow:0 24px 60px rgba(0,0,0,.35); text-align:center; }.login-box h1 { font-size:26px; margin:0 0 4px; }.login-box p { color:var(--muted); font-size:13px; margin:0 0 26px; }.login-box input { width:100%; height:44px; margin-bottom:13px; padding:0 14px; border:1px solid #dce2ed; border-radius:9px; font:inherit; font-size:14px; outline:none; }.login-box input:focus { border-color:var(--brand); }.login-box .btn { width:100%; height:44px; font-size:15px; }.login-error { min-height:18px; color:#bd4c55; font-size:12px; margin-bottom:8px; }
     .path-input { display:flex; gap:8px; align-items:center; }.path-input input { flex:1; min-width:0; }.path-pick { flex:0 0 auto; display:inline-flex; align-items:center; justify-content:center; width:38px; height:38px; border:1px solid #dce2ed; border-radius:9px; background:#fff; cursor:pointer; color:#5b6b8c; transition:.15s; padding:0; }.path-pick:hover { border-color:var(--brand); color:var(--brand); background:var(--brand-soft); }
     .dir-current { font-size:13px; color:#43516a; background:#f4f7fc; border:1px solid var(--line); border-radius:9px; padding:10px 12px; margin-bottom:12px; word-break:break-all; }.dir-list { max-height:42vh; overflow:auto; border:1px solid var(--line); border-radius:9px; }.dir-item { display:flex; align-items:center; gap:8px; padding:10px 12px; cursor:pointer; font-size:13px; color:#43516a; border-bottom:1px solid #eef2f9; }.dir-item:last-child { border-bottom:0; }.dir-item:hover { background:var(--brand-soft); }.dir-empty { padding:20px; text-align:center; color:var(--muted); font-size:13px; }
@@ -127,8 +158,8 @@
     <aside>
       <div class="brand"><div class="brand-mark">Y</div>VisionLab</div>
       <div class="side-label">工作台</div>
-      <div class="nav-item" data-view="label"><span class="nav-icon"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="7" y="7" width="10" height="10" rx="1"/></svg></span>云端管理</div>
       <div class="nav-item active" data-view="train"><span class="nav-icon"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg></span>训练管理</div>
+      <div class="nav-item" data-view="label"><span class="nav-icon"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="7" y="7" width="10" height="10" rx="1"/></svg></span>云端管理</div>
       <div class="nav-item" data-view="datasets"><span class="nav-icon"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg></span>数据集</div>
       <div class="nav-item" data-view="models"><span class="nav-icon"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.3 7l8.7 5 8.7-5"/><path d="M12 22V12"/></svg></span>模型仓库</div>
       <div class="nav-item" data-view="tasks"><span class="nav-icon"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg></span>训练任务</div>
@@ -177,6 +208,7 @@
           <button class="lb-tab on" data-lbtab="pending" type="button">待标注</button>
           <button class="lb-tab" data-lbtab="labeled" type="button">已标注</button>
           <button class="lb-tab" data-lbtab="ignored" type="button">已忽略</button>
+          <button class="lb-tab" data-lbtab="records" type="button">标注记录</button>
           <button class="lb-tab" data-lbtab="train" type="button">训练与模型</button>
         </div>
         <div id="lb-panel-samples">
@@ -184,11 +216,33 @@
             <div><label for="lb-kind">样本类型</label><select id="lb-kind"><option value="rec">车牌识别（rec）</option><option value="det">目标检测（det）</option><option value="pdet">车牌检测（pdet）</option></select></div>
             <div><label for="lb-device">设备筛选</label><select id="lb-device"><option value="">全部设备</option></select></div>
             <div><label for="lb-country">国家</label><select id="lb-country"></select></div>
+            <div><label for="lb-labeled-by">标注人</label><select id="lb-labeled-by"><option value="">全部标注人</option></select></div>
+            <div><label for="lb-date-from">标注开始日期</label><input id="lb-date-from" type="date" /></div>
+            <div><label for="lb-date-to">标注结束日期</label><input id="lb-date-to" type="date" /></div>
           </div>
           <div class="lb-chips" id="lb-counts"></div>
+          <div class="lb-bulk" id="lb-bulk-bar">
+            <label title="全选当前已加载的样本"><input type="checkbox" id="lb-sel-all"> 全选已加载</label>
+            <button class="btn danger solid" id="lb-bulk-del" type="button" disabled>删除选中 (0)</button>
+            <button class="btn danger" id="lb-bulk-del-filter" type="button">删除当前筛选全部</button>
+            <span class="text-small" id="lb-bulk-hint" style="color:var(--muted);font-size:12px"></span>
+          </div>
           <div class="lb-grid" id="lb-sample-grid"></div>
           <div class="empty-state" id="lb-sample-empty" style="display:none">暂无样本</div>
           <div class="lb-loadmore"><button class="btn" id="lb-loadmore-btn" type="button" style="display:none">加载更多</button></div>
+        </div>
+        <div id="lb-panel-records" style="display:none">
+          <div class="lb-toolbar">
+            <div><label for="lb-rec-kind">样本类型</label><select id="lb-rec-kind"><option value="">全部类型</option><option value="rec">车牌识别（rec）</option><option value="det">目标检测（det）</option><option value="pdet">车牌检测（pdet）</option></select></div>
+            <div><label for="lb-rec-action">操作</label><select id="lb-rec-action"><option value="">全部操作</option><option value="label">标注</option><option value="ignore">忽略</option><option value="pending">退回待标注</option></select></div>
+            <div><label for="lb-rec-user">标注人</label><select id="lb-rec-user"><option value="">全部标注人</option></select></div>
+            <div><label for="lb-rec-from">开始日期</label><input id="lb-rec-from" type="date" /></div>
+            <div><label for="lb-rec-to">结束日期</label><input id="lb-rec-to" type="date" /></div>
+            <div><button class="btn primary" id="lb-rec-query" type="button">查询</button></div>
+          </div>
+          <div class="lb-chips"><span class="lb-chip" id="lb-rec-summary">共 0 条标注记录</span></div>
+          <div class="table-wrap"><table class="lb-table"><thead><tr><th>时间</th><th>样本</th><th>样本类型</th><th>操作</th><th>标注人</th><th>内容</th><th>设备</th><th>国家</th></tr></thead><tbody id="lb-rec-body"><tr><td colspan="8" style="color:var(--muted)">暂无标注记录</td></tr></tbody></table></div>
+          <div class="lb-loadmore"><button class="btn" id="lb-rec-more" type="button" style="display:none">加载更多</button></div>
         </div>
         <div id="lb-panel-train" style="display:none">
           <section class="card" style="margin-bottom:22px">
@@ -368,6 +422,7 @@
       <div class="form-grid">
         <div><label for="nu-name">用户名</label><input id="nu-name" type="text" placeholder="如 zhangsan" /></div>
         <div><label for="nu-pwd">密码（至少 6 位）</label><input id="nu-pwd" type="password" placeholder="••••••" /></div>
+        <div class="full"><label for="nu-role">角色</label><select id="nu-role"><option value="labeler" selected>标注员（仅图片标注，不参与训练）</option><option value="admin">管理员（全部功能）</option></select></div>
       </div>
       <div class="actions"><button class="btn" id="user-modal-cancel" type="button">取消</button><button class="btn primary" id="user-modal-submit" type="button">创建</button></div>
     </div>
@@ -451,8 +506,9 @@
         });
         authToken = res.token || '';
         localStorage.setItem('visionlab-token', authToken);
-        currentUserIsAdmin = !!res.is_admin;
+        currentUserIsAdmin = !!(res.is_admin || res.role === 'admin');
         document.getElementById('login-pwd').value = '';
+        if (!currentUserIsAdmin) { window.location.href = '/label'; return; }
         hideLogin();
         initApp();
       } catch (e) {
@@ -779,10 +835,48 @@
     }
     window.reportHardwareMetrics = setHardwareMetrics;
     window.addEventListener('hardware-metrics', event => setHardwareMetrics(event.detail));
+    function applyRoleUI() {
+      const labeler = !currentUserIsAdmin;
+      document.body.classList.toggle('role-labeler', labeler);
+      if (!labeler) {
+        // 管理员：恢复全部导航（同页从标注员切换回管理员时）
+        document.querySelectorAll('.nav-item[data-view]').forEach(n => { n.style.display = ''; });
+        document.querySelectorAll('.side-label, .help, .global-bar').forEach(el => { el.style.display = ''; });
+        document.querySelectorAll('.lb-tab[data-lbtab="train"]').forEach(el => { el.style.display = ''; });
+        const bulk = document.getElementById('lb-bulk-bar');
+        if (bulk) bulk.style.display = '';
+        return;
+      }
+      // 标注员仅开放云端管理的图片标注，隐藏训练/模型/数据集/系统等入口
+      document.querySelectorAll('.nav-item[data-view]').forEach(n => {
+        if (n.dataset.view !== 'label') n.style.display = 'none';
+      });
+      document.querySelectorAll('.side-label, .help, .global-bar').forEach(el => { el.style.display = 'none'; });
+      document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+      const lv = document.querySelector('.view[data-view="label"]');
+      if (lv) lv.classList.add('active');
+      document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+      const ln = document.querySelector('.nav-item[data-view="label"]');
+      if (ln) ln.classList.add('active');
+      document.querySelectorAll('.lb-tab[data-lbtab="train"]').forEach(el => { el.style.display = 'none'; });
+      const bulk = document.getElementById('lb-bulk-bar');
+      if (bulk) bulk.style.display = 'none';
+      // 切回「待标注」列表
+      lbState.tab = 'pending';
+      document.querySelectorAll('.lb-tab').forEach(b => b.classList.toggle('on', b.dataset.lbtab === 'pending'));
+      const sp = document.getElementById('lb-panel-samples');
+      if (sp) sp.style.display = '';
+      const tp = document.getElementById('lb-panel-train');
+      if (tp) tp.style.display = 'none';
+      const rp = document.getElementById('lb-panel-records');
+      if (rp) rp.style.display = 'none';
+    }
     function initApp() {
       if (appInited) return;
       appInited = true;
       wsStop = false;
+      applyRoleUI();
+      if (!currentUserIsAdmin) { loadLabelView(); return; }
       connectWebSocket();
       refreshEnvironment(document.getElementById('model').value);
       loadSettings();
@@ -797,7 +891,8 @@
       if (authToken) {
         try {
           const me = await api('/api/auth/me');
-          currentUserIsAdmin = !!me.is_admin;
+          currentUserIsAdmin = !!(me.is_admin || me.role === 'admin');
+          if (!currentUserIsAdmin) { window.location.href = '/label'; return; }
           hideLogin();
           initApp();
           return;
@@ -807,6 +902,7 @@
       }
       if (authToken) {
         // 服务不可达（网络错误）→ 进入离线浏览模式，不强制登录
+        currentUserIsAdmin = true;
         hideLogin();
         initApp();
       } else {
@@ -1376,11 +1472,13 @@
           return;
         }
         res.users.forEach(u => {
-          const isAdmin = !!u.is_admin;
+          const isAdmin = !!(u.is_admin || u.role === 'admin');
+          const roleText = isAdmin ? '超级管理员' : '标注员（仅图片标注）';
+          const roleCls = isAdmin ? 'badge custom' : 'badge upload';
           const tr = document.createElement('tr');
           tr.title = '双击修改密码';
           tr.innerHTML = '<td>' + u.username + '</td>' +
-            '<td>' + (isAdmin ? '<span class="badge custom">超级管理员</span>' : '<span class="badge upload">普通用户</span>') + '</td>' +
+            '<td><span class="' + roleCls + '">' + roleText + '</span></td>' +
             '<td>' + formatTime(u.created_at) + '</td>' +
             '<td>' + (isAdmin ? '' : '<button class="btn-link danger" data-user-del="' + u.username + '">删除</button>') + '</td>';
           tr.addEventListener('dblclick', () => openUserPwdModal(u.username));
@@ -1419,6 +1517,8 @@
     document.getElementById('add-user-btn').addEventListener('click', () => {
       document.getElementById('nu-name').value = '';
       document.getElementById('nu-pwd').value = '';
+      const roleSel = document.getElementById('nu-role');
+      if (roleSel) roleSel.value = 'labeler';
       userModal.style.display = 'flex';
     });
     document.getElementById('user-modal-close').addEventListener('click', () => { userModal.style.display = 'none'; });
@@ -1426,9 +1526,10 @@
     document.getElementById('user-modal-submit').addEventListener('click', async () => {
       const username = document.getElementById('nu-name').value.trim();
       const password = document.getElementById('nu-pwd').value;
+      const role = document.getElementById('nu-role') ? document.getElementById('nu-role').value : 'labeler';
       if (!username || password.length < 6) { showToast('用户名必填，密码至少 6 位'); return; }
       try {
-        const r = await api('/api/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) });
+        const r = await api('/api/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password, role }) });
         showToast(r.message || '已新增用户');
         userModal.style.display = 'none';
         loadUsers();
@@ -2052,9 +2153,9 @@
     const LB_COLORS = ['蓝色', '黄色', '绿色', '白色', '黑色'];
     const LB_KIND_TEXT = { rec: '车牌识别', det: '目标检测', pdet: '车牌检测' };
     const LB_STATUS_TEXT = { pending: '待标注', labeled: '已标注', ignored: '已忽略', queued: '排队中', running: '训练中', done: '已完成', failed: '失败' };
-    const lbState = { tab: 'pending', kind: 'rec', offset: 0, limit: 60, clsKind: 'det', det: {}, lastCls: 'person', inited: false, job: null, models: [] };
+    const lbState = { tab: 'pending', kind: 'rec', offset: 0, limit: 60, clsKind: 'det', det: {}, lastCls: 'person', inited: false, job: null, models: [], sel: new Set(), loaded: new Set(), lastCounts: {}, recOffset: 0, recLimit: 100, recItems: [] };
     const lbClasses = { det: [], pdet: [] };
-    let lbDrag = null, lbQuadDrag = null, lbCountryList = [{ code: 'CN', name: '中国' }];
+    let lbDrag = null, lbQuadDrag = null, lbBoxDrag = null, lbBoxResize = null, lbPan = null, lbSpaceDown = false, lbCountryList = [{ code: 'CN', name: '中国' }];
     let lbAutoTimer = null;
 
     function esc(s) {
@@ -2067,6 +2168,20 @@
     }
     function lbErr(e) { return parseErr(e) || (e && e.message) || '未知错误'; }
     function lbEl(id) { return document.getElementById(id); }
+    function lbDateTs(id, endOfDay) {
+      // 日期选择框按浏览器本地时区换算成时间戳（秒），结束日期包含当天整天
+      const el = lbEl(id);
+      const v = el ? el.value : '';
+      if (!v) return null;
+      const d = new Date(v + 'T00:00:00');
+      if (Number.isNaN(d.getTime())) return null;
+      if (endOfDay) d.setDate(d.getDate() + 1);
+      return d.getTime() / 1000 - (endOfDay ? 0.001 : 0);
+    }
+    function lbLabelerRow(s) {
+      if (!s.labeled_by && !s.labeled_at) return '';
+      return `<div class="lb-meta-row"><span>标注人：<b>${esc(s.labeled_by || '-')}</b></span><span>标注时间：<b>${s.labeled_at ? lbFmtTime(s.labeled_at) : '-'}</b></span></div>`;
+    }
 
     function lbAuth(url) {
       if (!authToken) return url;
@@ -2093,13 +2208,18 @@
       return `<button class="btn" type="button" onclick="lbSetStatus(${s.id},'pending')">退回待标注</button><button class="btn" type="button" onclick="lbSetStatus(${s.id},'ignore')">忽略</button>`;
     }
 
+    function lbPickHtml(sid) {
+      const id = Number(sid);
+      return `<label class="lb-pick" title="选择样本（可批量删除）" onclick="event.stopPropagation()"><input type="checkbox" class="lb-pick-cb" data-lb-id="${id}" ${lbState.sel.has(id) ? 'checked' : ''} onchange="lbPickToggle(${id}, this.checked)"></label>`;
+    }
+
     function renderLbCard(s) {
       const kind = s.kind || 'rec';
       if (kind === 'det' || kind === 'pdet') return renderLbDetCard(s);
       const colorOpts = ['<option value="">未知</option>'].concat(
         LB_COLORS.map((c) => `<option value="${c}" ${s.correct_color === c ? 'selected' : ''}>${c}</option>`)
       ).join('');
-      return `<div class="lb-card">
+      return `<div class="lb-card">${currentUserIsAdmin ? lbPickHtml(s.id) : ''}
         <div class="lb-thumb" id="lbthumb-${s.id}">
           <img src="${esc(lbAuth(`${s.image_url}?t=${s.id}`))}" alt="车牌样本" loading="lazy">
         </div>
@@ -2107,6 +2227,7 @@
           <div class="lb-meta-row"><span>#${s.id}</span><span class="lb-tag ${s.status}">${LB_STATUS_TEXT[s.status] || s.status}</span><span>预测：<b>${esc(s.pred_text || '-')}</b></span><span>置信：<b>${Number(s.pred_conf || 0).toFixed(2)}</b></span></div>
           <div class="lb-meta-row"><span>来源：<b>${esc(s.source || '-')}</b></span><span>设备：<b>${esc(s.device_id || '未知')}</b></span><span>IP：<b>${esc(s.client_ip || '-')}</b></span></div>
           <div class="lb-meta-row"><span>国家：<b>${esc(s.country || 'CN')}</b></span><span>${lbFmtTime(s.created_at)}</span></div>
+          ${lbLabelerRow(s)}
         </div>
         <div class="lb-input-row">
           <input type="text" id="lbtxt-${s.id}" maxlength="8" placeholder="正确车牌号" value="${esc(s.correct_text || '')}">
@@ -2115,7 +2236,7 @@
         <div class="lb-card-actions">
           <button class="btn primary" type="button" onclick="saveLbLabel(${s.id})">保存标注</button>
           ${lbStatusButtons(s)}
-          <button class="btn" type="button" onclick="lbDelSample(${s.id})">删除</button>
+          ${currentUserIsAdmin ? `<button class="btn" type="button" onclick="lbDelSample(${s.id})">删除</button>` : ''}
         </div>
       </div>`;
     }
@@ -2124,21 +2245,28 @@
       const isPdet = (s.kind || 'rec') === 'pdet';
       const weak = s.extra && s.extra.weak != null ? s.extra.weak : '-';
       const accepted = s.extra && s.extra.accepted != null ? s.extra.accepted : '-';
-      return `<div class="lb-card">
-        <div class="lb-det-wrap" id="lbwrap-${s.id}">
-          <img src="${esc(lbAuth(`${s.image_url}?t=${s.id}`))}" alt="${isPdet ? '车牌检测样本' : '检测样本'}" draggable="false" onmousedown="lbDetDown(event, ${s.id})">
-          <div class="lb-det-overlay" id="lbov-${s.id}"></div>
+      return `<div class="lb-card">${currentUserIsAdmin ? lbPickHtml(s.id) : ''}
+        <div class="lb-det-view" id="lbview-${s.id}" oncontextmenu="return false">
+          <div class="lb-det-wrap" id="lbwrap-${s.id}">
+            <img src="${esc(lbAuth(`${s.image_url}?t=${s.id}`))}" alt="${isPdet ? '车牌检测样本' : '检测样本'}" draggable="false" onmousedown="lbDetDown(event, ${s.id})">
+            <div class="lb-det-overlay" id="lbov-${s.id}"></div>
+          </div>
+          <div class="lb-zoom-bar" id="lbzoom-${s.id}" title="滚轮缩放 · 按住中键/右键拖动画面 · 左键拖拽画框；按住已有框左键可拖动位置，按住框的边/角可调整大小">
+            <span class="lb-zoom-pct" id="lbpct-${s.id}">100%</span>
+            <button type="button" onclick="lbZoomReset(${s.id})" title="恢复 100% 显示">重置</button>
+          </div>
         </div>
         <div class="lb-meta">
           <div class="lb-meta-row"><span>#${s.id}</span><span class="lb-tag ${s.status}">${LB_STATUS_TEXT[s.status] || s.status}</span><span>弱检出：<b>${weak}</b></span>${isPdet ? '' : `<span>正式框：<b>${accepted}</b></span>`}</div>
           <div class="lb-meta-row"><span>来源：<b>${esc(s.source || '-')}</b></span><span>设备：<b>${esc(s.device_id || '未知')}</b></span><span>IP：<b>${esc(s.client_ip || '-')}</b></span></div>
           <div class="lb-meta-row"><span>国家：<b>${esc(s.country || 'CN')}</b></span><span>${lbFmtTime(s.created_at)}</span></div>
+          ${lbLabelerRow(s)}
         </div>
         <div class="lb-box-list" id="lbboxes-${s.id}"></div>
         <div class="lb-card-actions">
           <button class="btn primary" type="button" onclick="saveLbDetLabel(${s.id})">保存标注</button>
           ${lbStatusButtons(s)}
-          <button class="btn" type="button" onclick="lbDelSample(${s.id})">删除</button>
+          ${currentUserIsAdmin ? `<button class="btn" type="button" onclick="lbDelSample(${s.id})">删除</button>` : ''}
         </div>
       </div>`;
     }
@@ -2157,7 +2285,7 @@
       });
       const cur = lbState.det[s.id];
       if (!cur) {
-        lbState.det[s.id] = { kind, boxes: serverBoxes, sel: -1, dirty: false, lastCls: isPdet ? 'single' : lbState.lastCls };
+        lbState.det[s.id] = { kind, boxes: serverBoxes, sel: -1, dirty: false, lastCls: isPdet ? 'single' : lbState.lastCls, zoom: 1, panX: 0, panY: 0 };
       } else if (!cur.dirty) {
         cur.kind = kind;
         cur.boxes = serverBoxes;
@@ -2182,7 +2310,9 @@
             quadHtml = `<svg class="lb-quad-svg" viewBox="0 0 100 100" preserveAspectRatio="none"><polygon class="lb-quad-poly ${selCls}" points="${pts}"></polygon></svg>`
               + b.quad.map((p, k) => `<div class="lb-quad-pt ${selCls}" style="left:${p[0] * 100}%;top:${p[1] * 100}%" title="角点${k + 1}" onmousedown="lbQuadPtDown(event, ${id}, ${i}, ${k})"></div>`).join('');
           }
-          return `<div class="lb-det-box ${selCls}" style="left:${x * 100}%;top:${y * 100}%;width:${w * 100}%;height:${h * 100}%" onmousedown="lbBoxDown(event, ${id}, ${i})"><span class="lb-det-label">${esc(lbClsLabel(st.kind, b.cls))}</span></div>${quadHtml}`;
+          const edges = ['n', 's', 'e', 'w', 'nw', 'ne', 'se', 'sw'].map((edge) =>
+            `<div class="lb-edge ${edge}" onmousedown="lbResizeDown(event, ${id}, ${i}, '${edge}')"></div>`).join('');
+          return `<div class="lb-det-box ${selCls}" style="left:${x * 100}%;top:${y * 100}%;width:${w * 100}%;height:${h * 100}%" onmousedown="lbBoxDown(event, ${id}, ${i})">${edges}<span class="lb-det-label">${esc(lbClsLabel(st.kind, b.cls))}</span></div>${quadHtml}`;
         }).join('');
       }
       const list = lbEl('lbboxes-' + id);
@@ -2193,9 +2323,87 @@
             ${clsList.map((c) => `<option value="${esc(c)}" ${b.cls === c ? 'selected' : ''}>${esc(lbClsLabel(st.kind, c))}</option>`).join('')}
           </select>
           <button class="btn-link danger" type="button" onclick="event.stopPropagation();lbDelBox(${id},${i})">删除</button>
-        </div>`).join('') : `<div class="lb-meta">${isPdet ? '在图片上按住拖拽画框，再拖动绿色角点校正车牌四角' : '在图片上按住拖拽画框'}</div>`;
+        </div>`).join('') : `<div class="lb-meta">${isPdet ? '左键拖拽画框，按住已有框可拖动位置、按住边/角可调整大小，拖动绿色角点校正车牌四角；滚轮放大，按住鼠标中键/右键拖动画面' : '左键拖拽画框，按住已有框可拖动位置、按住边/角可调整大小；滚轮放大，按住鼠标中键/右键拖动画面'}</div>`;
       }
     }
+
+    function lbDetViewState(id) {
+      const st = lbState.det[id];
+      if (!st) return null;
+      if (st.zoom == null) { st.zoom = 1; st.panX = 0; st.panY = 0; }
+      return st;
+    }
+
+    function lbClampPan(st, vw, vh) {
+      st.panX = Math.min(0, Math.max(vw * (1 - st.zoom), st.panX));
+      st.panY = Math.min(0, Math.max(vh * (1 - st.zoom), st.panY));
+    }
+
+    function lbApplyZoom(id) {
+      const st = lbDetViewState(id);
+      const wrap = lbEl('lbwrap-' + id), view = lbEl('lbview-' + id);
+      if (!st || !wrap || !view) return;
+      const z = st.zoom;
+      wrap.style.transform = (z !== 1 || st.panX || st.panY)
+        ? `translate(${st.panX}px, ${st.panY}px) scale(${z})` : '';
+      wrap.style.setProperty('--lb-zoom', String(z));
+      const pct = lbEl('lbpct-' + id);
+      if (pct) pct.textContent = Math.round(z * 100) + '%';
+    }
+
+    window.lbZoomReset = function (id) {
+      const st = lbDetViewState(id);
+      if (!st) return;
+      st.zoom = 1; st.panX = 0; st.panY = 0;
+      lbApplyZoom(id);
+    };
+
+    function lbDetWheel(e, id) {
+      const st = lbDetViewState(id), view = lbEl('lbview-' + id);
+      if (!st || !view) return;
+      const oldZ = st.zoom;
+      const newZ = Math.max(1, Math.min(10, oldZ * Math.exp(-e.deltaY * 0.0015)));
+      if (Math.abs(newZ - oldZ) < 1e-4) {
+        if (oldZ > 1.001) e.preventDefault();
+        return;
+      }
+      e.preventDefault();
+      // 以光标位置为中心缩放：保持光标下的图像点不动
+      const vr = view.getBoundingClientRect();
+      const px = e.clientX - vr.left, py = e.clientY - vr.top;
+      const cx = (px - st.panX) / oldZ, cy = (py - st.panY) / oldZ;
+      st.zoom = newZ;
+      st.panX = px - cx * newZ;
+      st.panY = py - cy * newZ;
+      lbClampPan(st, view.clientWidth, view.clientHeight);
+      if (newZ <= 1.001) { st.panX = 0; st.panY = 0; }
+      lbApplyZoom(id);
+    }
+
+    function lbCanPan(e) {
+      // 左键始终用于画框标注；按住鼠标中键/右键（或空格+左键）拖拽移动画面
+      return e.button === 1 || e.button === 2 || (e.button === 0 && lbSpaceDown);
+    }
+
+    function lbStartPan(e, id, boxIdx) {
+      const st = lbDetViewState(id), view = lbEl('lbview-' + id);
+      if (!st || !view) return;
+      lbDrag = null;
+      lbQuadDrag = null;
+      lbBoxDrag = null;
+      lbBoxResize = null;
+      lbPan = { id, boxIdx, sx: e.clientX, sy: e.clientY, ox: st.panX, oy: st.panY, moved: false };
+      view.classList.add('panning');
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if (e.code !== 'Space') return;
+      const t = e.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+      lbSpaceDown = true;
+    });
+    window.addEventListener('keyup', (e) => { if (e.code === 'Space') lbSpaceDown = false; });
+    window.addEventListener('blur', () => { lbSpaceDown = false; lbBoxDrag = null; lbBoxResize = null; lbQuadDrag = null; lbDrag = null; });
 
     function lbNormPoint(e, id) {
       const img = document.querySelector(`#lbwrap-${id} img`);
@@ -2244,10 +2452,54 @@
     window.lbBoxDown = function (e, id, i) {
       e.stopPropagation();
       e.preventDefault();
-      const st = lbState.det[id];
+      const st = lbDetViewState(id);
       if (!st) return;
+      if (lbCanPan(e)) {
+        // 中键/右键按在框上：拖拽移动画面；空格+左键未拖动时松开选中该框
+        lbStartPan(e, id, e.button === 0 ? i : -1);
+        return;
+      }
+      if (e.button !== 0) return;
+      const p = lbNormPoint(e, id);
+      if (!p) return;
+      const box = st.boxes[i];
+      if (!box) return;
       st.sel = i;
+      lbDrag = null;
       lbQuadDrag = null;
+      lbBoxResize = null;
+      lbPan = null;
+      // 左键按住已有标注框：拖动移动整个框（含车牌四角）；未拖动则松开时保持选中
+      lbBoxDrag = {
+        id, i, sx: p[0], sy: p[1], px: e.clientX, py: e.clientY,
+        bbox: box.bbox.slice(),
+        quad: Array.isArray(box.quad) ? box.quad.map((q) => q.slice()) : null,
+        moved: false,
+      };
+      renderLbBoxes(id);
+    };
+    window.lbResizeDown = function (e, id, i, edge) {
+      e.stopPropagation();
+      e.preventDefault();
+      const st = lbDetViewState(id);
+      if (!st) return;
+      if (lbCanPan(e)) { lbStartPan(e, id, -1); return; }
+      if (e.button !== 0) return;
+      const p = lbNormPoint(e, id);
+      const box = st.boxes[i];
+      if (!p || !box) return;
+      st.sel = i;
+      lbDrag = null;
+      lbQuadDrag = null;
+      lbBoxDrag = null;
+      lbPan = null;
+      // 左键按住框的边/角：拖动调整对应边的大小（四角随框等比缩放）
+      lbBoxResize = {
+        id, i, edge, sx: p[0], sy: p[1], px: e.clientX, py: e.clientY,
+        bbox: box.bbox.slice(),
+        quad: Array.isArray(box.quad) ? box.quad.map((q) => q.slice()) : null,
+        moved: false,
+      };
       renderLbBoxes(id);
     };
     window.lbQuadPtDown = function (e, id, i, k) {
@@ -2258,16 +2510,27 @@
       if (!st || !st.boxes[i] || !st.boxes[i].quad) return;
       st.sel = i;
       lbDrag = null;
+      lbBoxDrag = null;
+      lbBoxResize = null;
       lbQuadDrag = { id, i, k };
       renderLbBoxes(id);
     };
     window.lbDetDown = function (e, id) {
+      const st = lbDetViewState(id);
+      if (!st) return;
+      if (lbCanPan(e)) {
+        e.preventDefault();
+        lbStartPan(e, id, -1);
+        return;
+      }
       if (e.button !== 0) return;
       e.preventDefault();
       const p = lbNormPoint(e, id);
-      const st = lbState.det[id];
-      if (!p || !st) return;
+      if (!p) return;
       lbQuadDrag = null;
+      lbBoxDrag = null;
+      lbBoxResize = null;
+      lbPan = null;
       lbDrag = { id, x0: p[0], y0: p[1], x1: p[0], y1: p[1] };
       st.sel = -1;
       renderLbBoxes(id);
@@ -2275,6 +2538,75 @@
     };
 
     window.addEventListener('mousemove', (e) => {
+      if (lbPan) {
+        const st = lbDetViewState(lbPan.id), view = lbEl('lbview-' + lbPan.id);
+        if (!st || !view) { lbPan = null; return; }
+        const dx = e.clientX - lbPan.sx, dy = e.clientY - lbPan.sy;
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) lbPan.moved = true;
+        if (lbPan.moved) {
+          st.panX = lbPan.ox + dx;
+          st.panY = lbPan.oy + dy;
+          lbClampPan(st, view.clientWidth, view.clientHeight);
+          lbApplyZoom(lbPan.id);
+        }
+        return;
+      }
+      if (lbBoxResize) {
+        const { id, i, edge } = lbBoxResize;
+        const st = lbState.det[id];
+        const p = lbNormPoint(e, id);
+        if (!st || !p || !st.boxes[i]) return;
+        if (!lbBoxResize.moved) {
+          if (Math.abs(e.clientX - lbBoxResize.px) <= 2 && Math.abs(e.clientY - lbBoxResize.py) <= 2) return;
+          lbBoxResize.moved = true;
+        }
+        const dx = p[0] - lbBoxResize.sx, dy = p[1] - lbBoxResize.sy;
+        const [ox, oy, ow, oh] = lbBoxResize.bbox;
+        let x0 = ox, y0 = oy, x1 = ox + ow, y1 = oy + oh;
+        const MIN = 0.01;
+        if (edge.includes('w')) x0 = Math.max(0, Math.min(x1 - MIN, ox + dx));
+        if (edge.includes('e')) x1 = Math.min(1, Math.max(x0 + MIN, ox + ow + dx));
+        if (edge.includes('n')) y0 = Math.max(0, Math.min(y1 - MIN, oy + dy));
+        if (edge.includes('s')) y1 = Math.min(1, Math.max(y0 + MIN, oy + oh + dy));
+        const box = st.boxes[i];
+        box.bbox = [x0, y0, x1 - x0, y1 - y0].map((v) => Number(v.toFixed(5)));
+        if (box.quad && lbBoxResize.quad && box.quad.length === 4) {
+          const sx = (x1 - x0) / Math.max(ow, 1e-6), sy = (y1 - y0) / Math.max(oh, 1e-6);
+          box.quad = lbBoxResize.quad.map((q) => [
+            Number(Math.min(1, Math.max(0, x0 + (q[0] - ox) * sx)).toFixed(5)),
+            Number(Math.min(1, Math.max(0, y0 + (q[1] - oy) * sy)).toFixed(5)),
+          ]);
+        }
+        st.dirty = true;
+        renderLbBoxes(id);
+        return;
+      }
+      if (lbBoxDrag) {
+        const { id, i } = lbBoxDrag;
+        const st = lbState.det[id];
+        const p = lbNormPoint(e, id);
+        if (!st || !p || !st.boxes[i]) return;
+        if (!lbBoxDrag.moved) {
+          if (Math.abs(e.clientX - lbBoxDrag.px) <= 2 && Math.abs(e.clientY - lbBoxDrag.py) <= 2) return;
+          lbBoxDrag.moved = true;
+        }
+        const dx = p[0] - lbBoxDrag.sx, dy = p[1] - lbBoxDrag.sy;
+        const [ox, oy, ow, oh] = lbBoxDrag.bbox;
+        const nx = Math.min(1 - ow, Math.max(0, ox + dx));
+        const ny = Math.min(1 - oh, Math.max(0, oy + dy));
+        const adx = nx - ox, ady = ny - oy;
+        const box = st.boxes[i];
+        box.bbox = [nx, ny, ow, oh].map((v) => Number(v.toFixed(5)));
+        if (box.quad && lbBoxDrag.quad && box.quad.length === 4) {
+          box.quad = lbBoxDrag.quad.map((q) => [
+            Number(Math.min(1, Math.max(0, q[0] + adx)).toFixed(5)),
+            Number(Math.min(1, Math.max(0, q[1] + ady)).toFixed(5)),
+          ]);
+        }
+        st.dirty = true;
+        renderLbBoxes(id);
+        return;
+      }
       if (lbQuadDrag) {
         const { id, i, k } = lbQuadDrag;
         const st = lbState.det[id];
@@ -2299,6 +2631,39 @@
     });
 
     window.addEventListener('mouseup', () => {
+      if (lbPan) {
+        const { id, boxIdx, moved } = lbPan;
+        lbPan = null;
+        const view = lbEl('lbview-' + id);
+        if (view) view.classList.remove('panning');
+        if (!moved && boxIdx >= 0) {
+          const st = lbDetViewState(id);
+          if (st) { st.sel = boxIdx; lbQuadDrag = null; renderLbBoxes(id); }
+        }
+        return;
+      }
+      if (lbBoxResize) {
+        const { id, i, moved } = lbBoxResize;
+        lbBoxResize = null;
+        const st = lbDetViewState(id);
+        if (st) {
+          st.sel = i;
+          if (moved) st.dirty = true;
+          renderLbBoxes(id);
+        }
+        return;
+      }
+      if (lbBoxDrag) {
+        const { id, i, moved } = lbBoxDrag;
+        lbBoxDrag = null;
+        const st = lbDetViewState(id);
+        if (st) {
+          st.sel = i;
+          if (moved) st.dirty = true;
+          renderLbBoxes(id);
+        }
+        return;
+      }
       if (lbQuadDrag) { lbQuadDrag = null; return; }
       if (!lbDrag) return;
       const { id, x0, y0, x1, y1 } = lbDrag;
@@ -2379,10 +2744,100 @@
         try {
           await api(`${LB_API}/samples/${id}`, { method: 'DELETE' });
           delete lbState.det[id];
+          lbState.sel.delete(Number(id));
+          lbState.loaded.delete(Number(id));
           showToast(`#${id} 已删除`);
           loadLbSamples();
         } catch (err) {
           showToast('删除失败：' + lbErr(err));
+        }
+      });
+    };
+
+    function syncLbBulk() {
+      const n = lbState.sel.size;
+      const delBtn = lbEl('lb-bulk-del');
+      if (delBtn) { delBtn.disabled = n === 0; delBtn.textContent = `删除选中 (${n})`; }
+      const all = lbEl('lb-sel-all');
+      if (all) {
+        const loaded = Array.from(lbState.loaded);
+        const picked = loaded.filter((id) => lbState.sel.has(id)).length;
+        all.checked = loaded.length > 0 && picked === loaded.length;
+        all.indeterminate = picked > 0 && picked < loaded.length;
+      }
+      const hint = lbEl('lb-bulk-hint');
+      if (hint) {
+        const total = Number((lbState.lastCounts || {})[lbState.tab] || 0);
+        hint.textContent = `当前筛选共 ${total} 条，已加载 ${lbState.loaded.size} 条`;
+      }
+    }
+
+    window.lbPickToggle = function (id, checked) {
+      const n = Number(id);
+      if (checked) lbState.sel.add(n); else lbState.sel.delete(n);
+      syncLbBulk();
+    };
+
+    window.lbPickAll = function (checked) {
+      lbState.loaded.forEach((id) => { if (checked) lbState.sel.add(id); else lbState.sel.delete(id); });
+      document.querySelectorAll('.lb-pick-cb').forEach((cb) => { cb.checked = !!checked; });
+      syncLbBulk();
+    };
+
+    function lbCurrentFilter() {
+      const status = lbState.tab === 'pending' ? 'pending' : lbState.tab === 'labeled' ? 'labeled' : 'ignored';
+      const filter = { status, kind: lbState.kind };
+      const dev = lbEl('lb-device').value || '';
+      const country = lbEl('lb-country').value || '';
+      if (dev) filter.device_id = dev;
+      if (country) filter.country = country;
+      return filter;
+    }
+
+    window.lbBulkDeleteSelected = function () {
+      const ids = Array.from(lbState.sel).map(Number);
+      if (!ids.length) { showToast('请先勾选要删除的样本'); return; }
+      showConfirm(`确定删除选中的 ${ids.length} 个样本？图片文件会一并删除，不可恢复。`, async () => {
+        try {
+          const res = await api(`${LB_API}/samples/batch-delete`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ids })
+          });
+          const n = res && res.deleted != null ? res.deleted : ids.length;
+          ids.forEach((id) => { lbState.sel.delete(Number(id)); lbState.loaded.delete(Number(id)); delete lbState.det[Number(id)]; });
+          showToast(`已删除 ${n} 个样本`);
+          await loadLbSamples();
+        } catch (err) {
+          showToast('批量删除失败：' + lbErr(err));
+        }
+      });
+    };
+
+    window.lbBulkDeleteFilter = function () {
+      const filter = lbCurrentFilter();
+      const total = Number((lbState.lastCounts || {})[filter.status] || 0);
+      if (!total) { showToast('当前筛选没有样本'); return; }
+      const extras = [
+        LB_KIND_TEXT[filter.kind] || filter.kind,
+        lbEl('lb-device').value ? ('设备 ' + lbEl('lb-device').value) : '全部设备',
+        filter.country ? ('国家 ' + filter.country) : '全部国家',
+      ].join(' / ');
+      showConfirm(`确定删除「${LB_STATUS_TEXT[filter.status] || filter.status}」下当前筛选的全部 ${total} 个样本？筛选：${extras}。图片文件会一并删除，不可恢复。`, async () => {
+        try {
+          const res = await api(`${LB_API}/samples/batch-delete`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filter })
+          });
+          const n = res && res.deleted != null ? res.deleted : total;
+          lbState.sel.clear();
+          lbState.loaded.clear();
+          for (const k in lbState.det) delete lbState.det[k];
+          showToast(`已删除 ${n} 个样本`);
+          await loadLbSamples();
+        } catch (err) {
+          showToast('批量删除失败：' + lbErr(err));
         }
       });
     };
@@ -2435,28 +2890,108 @@
       const status = lbState.tab === 'pending' ? 'pending' : lbState.tab === 'labeled' ? 'labeled' : 'ignored';
       const dev = lbEl('lb-device').value || '';
       const country = lbEl('lb-country').value || '';
+      const labeledBy = lbEl('lb-labeled-by') ? lbEl('lb-labeled-by').value : '';
+      const tsFrom = lbDateTs('lb-date-from', false);
+      const tsTo = lbDateTs('lb-date-to', true);
       const offset = reset ? 0 : lbState.offset;
       const limit = lbState.limit;
       const q = `status=${status}&limit=${limit}&offset=${offset}&kind=${lbState.kind}`
         + (dev ? `&device_id=${encodeURIComponent(dev)}` : '')
-        + (country ? `&country=${encodeURIComponent(country)}` : '');
+        + (country ? `&country=${encodeURIComponent(country)}` : '')
+        + (labeledBy ? `&labeled_by=${encodeURIComponent(labeledBy)}` : '')
+        + (tsFrom != null ? `&ts_from=${tsFrom}` : '')
+        + (tsTo != null ? `&ts_to=${tsTo}` : '');
       try {
         const data = await api(`${LB_API}/samples?${q}`);
+        lbState.lastCounts = data.counts || {};
         renderLbCounts(data.counts || {});
         const items = data.items || [];
+        if (reset) { lbState.sel.clear(); lbState.loaded.clear(); }
+        items.forEach((s) => lbState.loaded.add(Number(s.id)));
         lbState.offset = offset + items.length;
         const grid = lbEl('lb-sample-grid');
         const html = items.map(renderLbCard).join('');
         if (reset) grid.innerHTML = html; else grid.insertAdjacentHTML('beforeend', html);
         items.forEach((s) => {
           const kind = s.kind || 'rec';
-          if (kind === 'det' || kind === 'pdet') { initLbDetState(s); renderLbBoxes(s.id); }
+          if (kind === 'det' || kind === 'pdet') {
+            initLbDetState(s);
+            renderLbBoxes(s.id);
+            lbApplyZoom(s.id);
+            const view = lbEl('lbview-' + s.id);
+            if (view) view.addEventListener('wheel', (e) => lbDetWheel(e, s.id), { passive: false });
+          }
         });
         lbEl('lb-sample-empty').style.display = (reset && !items.length) ? 'block' : 'none';
         lbEl('lb-loadmore-btn').style.display = items.length >= limit ? '' : 'none';
+        syncLbBulk();
       } catch (err) {
         showToast('加载样本失败：' + lbErr(err));
       }
+    }
+
+    async function loadLbLabelers() {
+      try {
+        const data = await api(`${LB_API}/labelers`);
+        const items = Array.isArray(data.items) ? data.items : [];
+        ['lb-labeled-by', 'lb-rec-user'].forEach((id) => {
+          const sel = lbEl(id);
+          if (!sel) return;
+          const cur = sel.value;
+          sel.innerHTML = '<option value="">全部标注人</option>' + items.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+          sel.value = items.includes(cur) ? cur : '';
+        });
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    function lbActionText(action) {
+      return ({ label: '标注', ignore: '忽略', pending: '退回待标注' })[action] || action || '-';
+    }
+
+    async function loadLbRecords(append = false) {
+      if (!append) { lbState.recOffset = 0; lbState.recItems = []; }
+      const kind = lbEl('lb-rec-kind') ? lbEl('lb-rec-kind').value : '';
+      const action = lbEl('lb-rec-action') ? lbEl('lb-rec-action').value : '';
+      const user = lbEl('lb-rec-user') ? lbEl('lb-rec-user').value : '';
+      const tsFrom = lbDateTs('lb-rec-from', false);
+      const tsTo = lbDateTs('lb-rec-to', true);
+      let q = `limit=${lbState.recLimit}&offset=${lbState.recOffset}`;
+      if (kind) q += `&kind=${encodeURIComponent(kind)}`;
+      if (action) q += `&action=${encodeURIComponent(action)}`;
+      if (user) q += `&username=${encodeURIComponent(user)}`;
+      if (tsFrom != null) q += `&ts_from=${tsFrom}`;
+      if (tsTo != null) q += `&ts_to=${tsTo}`;
+      try {
+        const data = await api(`${LB_API}/records?${q}`);
+        const items = data.items || [];
+        lbState.recItems = append ? lbState.recItems.concat(items) : items;
+        lbState.recOffset = lbState.recItems.length;
+        renderLbRecords(Number(data.total || 0));
+      } catch (err) {
+        showToast('加载标注记录失败：' + lbErr(err));
+      }
+    }
+
+    function renderLbRecords(total) {
+      const body = lbEl('lb-rec-body');
+      if (!body) return;
+      const items = lbState.recItems || [];
+      const summary = lbEl('lb-rec-summary');
+      if (summary) summary.innerHTML = `共 <b>${total}</b> 条标注记录`;
+      body.innerHTML = items.length ? items.map((r) => `<tr>
+        <td style="white-space:nowrap">${lbFmtTime(r.created_at)}</td>
+        <td>#${r.sample_id}</td>
+        <td>${esc(LB_KIND_TEXT[r.kind] || r.kind || '-')}</td>
+        <td>${esc(lbActionText(r.action))}</td>
+        <td><b>${esc(r.username || '-')}</b></td>
+        <td style="font-size:12px">${esc(r.detail || '-')}</td>
+        <td>${esc(r.device_id || '-')}</td>
+        <td>${esc(r.country || 'CN')}</td>
+      </tr>`).join('') : `<tr><td colspan="8" style="color:var(--muted)">暂无标注记录</td></tr>`;
+      const more = lbEl('lb-rec-more');
+      if (more) more.style.display = items.length < total ? '' : 'none';
     }
 
     async function loadLbJobs() {
@@ -2795,8 +3330,10 @@
         await Promise.all([loadLbClasses('det'), loadLbClasses('pdet')]);
         onLbTrainKindChange();
         onLbClsKindChange();
+        loadLbLabelers();
       }
       if (lbState.tab === 'train') loadLbTrain();
+      else if (lbState.tab === 'records') loadLbRecords();
       else { loadLbDevices(); loadLbSamples(); }
     }
 
@@ -2807,31 +3344,53 @@
           tabs.forEach((b) => b.classList.remove('on'));
           btn.classList.add('on');
           lbState.tab = btn.dataset.lbtab;
-          const isTrain = lbState.tab === 'train';
-          lbEl('lb-panel-samples').style.display = isTrain ? 'none' : '';
+          const isTrain = lbState.tab === 'train' && currentUserIsAdmin;
+          const isRecords = lbState.tab === 'records';
+          lbEl('lb-panel-samples').style.display = (isTrain || isRecords) ? 'none' : '';
           lbEl('lb-panel-train').style.display = isTrain ? '' : 'none';
-          lbDrag = null; lbQuadDrag = null;
+          const recPanel = lbEl('lb-panel-records');
+          if (recPanel) recPanel.style.display = isRecords ? '' : 'none';
+          lbDrag = null; lbQuadDrag = null; lbBoxDrag = null; lbBoxResize = null;
           if (isTrain) loadLbTrain();
+          else if (isRecords) { loadLbLabelers(); loadLbRecords(); }
           else { lbState.offset = 0; loadLbDevices(); loadLbSamples(); }
         });
       });
       lbEl('lb-kind').addEventListener('change', () => {
         lbState.kind = lbEl('lb-kind').value;
-        lbDrag = null; lbQuadDrag = null;
+        lbDrag = null; lbQuadDrag = null; lbBoxDrag = null; lbBoxResize = null;
         for (const k in lbState.det) delete lbState.det[k];
         loadLbDevices();
         loadLbSamples();
       });
       lbEl('lb-country').addEventListener('change', () => {
-        lbDrag = null; lbQuadDrag = null;
+        lbDrag = null; lbQuadDrag = null; lbBoxDrag = null; lbBoxResize = null;
         for (const k in lbState.det) delete lbState.det[k];
         loadLbDevices();
         loadLbSamples();
       });
       lbEl('lb-device').addEventListener('change', () => loadLbSamples());
+      ['lb-labeled-by', 'lb-date-from', 'lb-date-to'].forEach((id) => {
+        const el = lbEl(id);
+        if (el) el.addEventListener('change', () => loadLbSamples());
+      });
+      ['lb-rec-kind', 'lb-rec-action', 'lb-rec-user', 'lb-rec-from', 'lb-rec-to'].forEach((id) => {
+        const el = lbEl(id);
+        if (el) el.addEventListener('change', () => loadLbRecords());
+      });
+      const recQuery = lbEl('lb-rec-query');
+      if (recQuery) recQuery.addEventListener('click', () => { loadLbLabelers(); loadLbRecords(); });
+      const recMore = lbEl('lb-rec-more');
+      if (recMore) recMore.addEventListener('click', () => loadLbRecords(true));
       lbEl('lb-loadmore-btn').addEventListener('click', () => loadLbSamples(false));
+      lbEl('lb-sel-all').addEventListener('change', (e) => window.lbPickAll(e.target.checked));
+      lbEl('lb-bulk-del').addEventListener('click', () => window.lbBulkDeleteSelected());
+      lbEl('lb-bulk-del-filter').addEventListener('click', () => window.lbBulkDeleteFilter());
       lbEl('lb-refresh-btn').addEventListener('click', () => {
-        if (lbState.tab === 'train') loadLbTrain(); else { loadLbDevices(); loadLbSamples(); }
+        loadLbLabelers();
+        if (lbState.tab === 'train') loadLbTrain();
+        else if (lbState.tab === 'records') loadLbRecords();
+        else { loadLbDevices(); loadLbSamples(); }
       });
       lbEl('lb-model-kind').addEventListener('change', () => loadLbModels());
       lbEl('lb-cls-kind').addEventListener('change', onLbClsKindChange);

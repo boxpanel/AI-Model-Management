@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import json
+import re
 import shutil
 import struct
 import zipfile
@@ -249,7 +250,8 @@ async def login(payload: dict[str, str]) -> dict[str, Any]:
     if not user or not auth_service.verify_password(password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="用户名或密码错误")
     token = auth_service.issue_token(username)
-    return {"ok": True, "token": token, "username": username, "is_admin": bool(user["is_admin"])}
+    role = _user_role(user)
+    return {"ok": True, "token": token, "username": username, "is_admin": role == "admin", "role": role}
 
 
 @app.post("/api/logout")
@@ -268,7 +270,8 @@ async def auth_me(authorization: str | None = Header(default=None)) -> dict[str,
     if not username:
         raise HTTPException(status_code=401, detail="登录已过期")
     user = db.get_user(username)
-    return {"ok": True, "username": username, "is_admin": bool(user["is_admin"]) if user else False}
+    role = _user_role(user) if user else "labeler"
+    return {"ok": True, "username": username, "is_admin": role == "admin", "role": role}
 
 
 @app.post("/api/change-password")
@@ -287,6 +290,16 @@ async def change_password(payload: dict[str, str], authorization: str | None = H
         raise HTTPException(status_code=400, detail="新密码至少 6 位")
     db.update_password(username, auth_service.hash_password(new))
     return {"ok": True, "message": "密码已修改"}
+
+
+def _user_role(user: dict[str, Any] | None) -> str:
+    """账号角色：admin=管理员（全部功能）；labeler=标注员（仅图片标注）。"""
+    if not user:
+        return "labeler"
+    role = str(user.get("role") or "").strip()
+    if role in ("admin", "labeler"):
+        return role
+    return "admin" if user.get("is_admin") else "labeler"
 
 
 def _current_user(authorization: str | None) -> dict[str, Any] | None:
@@ -312,7 +325,8 @@ async def users_list(authorization: str | None = Header(default=None)) -> dict[s
             {
                 "id": r["id"],
                 "username": r["username"],
-                "is_admin": bool(r["is_admin"]),
+                "is_admin": _user_role(r) == "admin",
+                "role": _user_role(r),
                 "created_at": r["created_at"],
             }
             for r in rows
@@ -329,12 +343,16 @@ async def user_create(payload: dict[str, str], authorization: str | None = Heade
         raise HTTPException(status_code=403, detail="仅超级管理员可管理用户")
     username = (payload.get("username") or "").strip()
     password = payload.get("password") or ""
+    role = (payload.get("role") or "labeler").strip()
+    if role not in ("admin", "labeler"):
+        raise HTTPException(status_code=400, detail="角色仅支持 admin（管理员）或 labeler（标注员）")
     if not username or len(password) < 6:
         raise HTTPException(status_code=400, detail="用户名必填，密码至少 6 位")
     if db.get_user(username):
         raise HTTPException(status_code=400, detail="用户名已存在")
-    db.create_user(username, auth_service.hash_password(password), is_admin=False)
-    return {"ok": True, "message": f"已新增用户 {username}"}
+    db.create_user(username, auth_service.hash_password(password), is_admin=(role == "admin"), role=role)
+    role_text = "管理员" if role == "admin" else "标注员（仅图片标注）"
+    return {"ok": True, "message": f"已新增{role_text} {username}", "role": role}
 
 
 @app.put("/api/users")
@@ -346,13 +364,27 @@ async def user_update(payload: dict[str, str], authorization: str | None = Heade
         raise HTTPException(status_code=403, detail="仅超级管理员可管理用户")
     username = (payload.get("username") or "").strip()
     new_password = payload.get("password") or ""
+    new_role = (payload.get("role") or "").strip()
     target = db.get_user(username)
     if not target:
         raise HTTPException(status_code=404, detail="用户不存在")
-    if len(new_password) < 6:
-        raise HTTPException(status_code=400, detail="新密码至少 6 位")
-    db.update_password(username, auth_service.hash_password(new_password))
-    return {"ok": True, "message": f"已重置 {username} 的密码"}
+    changed = []
+    if new_password:
+        if len(new_password) < 6:
+            raise HTTPException(status_code=400, detail="新密码至少 6 位")
+        db.update_password(username, auth_service.hash_password(new_password))
+        changed.append("密码")
+    if new_role:
+        if new_role not in ("admin", "labeler"):
+            raise HTTPException(status_code=400, detail="角色仅支持 admin 或 labeler")
+        if new_role != _user_role(target):
+            if username == user["username"]:
+                raise HTTPException(status_code=400, detail="不能修改当前登录账号自己的角色")
+            db.update_user_role(username, new_role)
+            changed.append("角色")
+    if not changed:
+        raise HTTPException(status_code=400, detail="没有需要更新的内容")
+    return {"ok": True, "message": f"已更新 {username} 的{'、'.join(changed)}"}
 
 
 @app.delete("/api/users")
@@ -394,6 +426,30 @@ def _is_image_path(path: str, method: str) -> bool:
     return method == "GET" and path.startswith("/api/label/samples/") and path.endswith("/image")
 
 
+# 标注员（role=labeler）只能访问图片标注相关接口，不能参与训练/模型/系统管理
+_LABELER_SAMPLE_ACTION = re.compile(r"^/api/label/samples/\d+/(image|label|ignore|pending)$")
+_LABELER_GET_PATHS = (
+    "/api/label/samples",
+    "/api/label/classes",
+    "/api/label/countries",
+    "/api/label/devices",
+    "/api/label/labelers",
+    "/api/label/records",
+    "/api/label/health",
+)
+
+
+def _is_labeler_path(path: str, method: str) -> bool:
+    """标注员权限白名单：仅标注相关读写、自身账号信息与改密。"""
+    if path in ("/api/auth/me", "/api/change-password", "/api/logout"):
+        return True
+    if method == "GET" and path in _LABELER_GET_PATHS:
+        return True
+    if _LABELER_SAMPLE_ACTION.match(path) and method in ("GET", "POST"):
+        return True
+    return False
+
+
 @app.middleware("http")
 async def auth_middleware(request: Any, call_next: Any) -> Any:
     path = request.url.path
@@ -418,8 +474,16 @@ async def auth_middleware(request: Any, call_next: Any) -> Any:
         auth_header = request.headers.get("authorization", "")
         if not auth_header.startswith("Bearer "):
             return JSONResponse(status_code=401, content={"detail": "未登录"})
-        if not auth_service.validate_token(auth_header[7:].strip()):
+        username = auth_service.validate_token(auth_header[7:].strip())
+        if not username:
             return JSONResponse(status_code=401, content={"detail": "登录已过期"})
+        user = db.get_user(username)
+        if not user:
+            return JSONResponse(status_code=401, content={"detail": "账号不存在"})
+        request.state.username = username
+        request.state.user = user
+        if _user_role(user) != "admin" and not _is_labeler_path(path, request.method):
+            return JSONResponse(status_code=403, content={"detail": "当前账号仅可进行图片标注"})
     return await call_next(request)
 
 
@@ -918,5 +982,14 @@ async def index() -> FileResponse:
     # 部署新代码后普通刷新即拿到最新页面（无需强刷）
     return FileResponse(
         BASE_DIR / "index.html",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
+
+@app.get("/label")
+async def label_page() -> FileResponse:
+    # 一般用户（标注员）专用标注页：独立精简页面，只含图片标注功能
+    return FileResponse(
+        BASE_DIR / "label.html",
         headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
     )

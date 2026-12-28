@@ -115,7 +115,20 @@ def init_db() -> None:
                 client_ip TEXT DEFAULT '',
                 kind TEXT DEFAULT 'rec',
                 boxes TEXT DEFAULT '',
-                country TEXT DEFAULT 'CN'
+                country TEXT DEFAULT 'CN',
+                labeled_by TEXT DEFAULT '',
+                labeled_at REAL
+            );
+            CREATE TABLE IF NOT EXISTS label_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sample_id INTEGER NOT NULL,
+                kind TEXT DEFAULT 'rec',
+                action TEXT DEFAULT 'label',
+                username TEXT DEFAULT '',
+                detail TEXT DEFAULT '',
+                device_id TEXT DEFAULT '',
+                country TEXT DEFAULT 'CN',
+                created_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS models (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -225,6 +238,11 @@ def init_db() -> None:
         # 旧库迁移：样本按国家归档；历史数据都是中国车牌规则采集的
         if "country" not in cols:
             conn.execute("ALTER TABLE samples ADD COLUMN country TEXT DEFAULT 'CN'")
+        # 旧库迁移：记录标注人与标注时间
+        if "labeled_by" not in cols:
+            conn.execute("ALTER TABLE samples ADD COLUMN labeled_by TEXT DEFAULT ''")
+        if "labeled_at" not in cols:
+            conn.execute("ALTER TABLE samples ADD COLUMN labeled_at REAL")
         conn.executescript(
             """
             CREATE INDEX IF NOT EXISTS idx_samples_status_id ON samples(status, id DESC);
@@ -232,6 +250,8 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_samples_created_at ON samples(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_samples_kind_status ON samples(kind, status, id DESC);
             CREATE INDEX IF NOT EXISTS idx_samples_country_kind ON samples(country, kind, status, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_label_records_time ON label_records(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_label_records_user ON label_records(username, created_at DESC);
             """
         )
         job_cols = {row["name"] for row in conn.execute("PRAGMA table_info(train_jobs)")}
@@ -366,7 +386,8 @@ def sample_image_path(sample: dict) -> Path:
 
 def list_samples(status: str | None = None, limit: int = 200, offset: int = 0,
                  device_id: str | None = None, kind: str | None = None,
-                 country: str | None = None) -> list[dict]:
+                 country: str | None = None, labeled_by: str | None = None,
+                 ts_from: float | None = None, ts_to: float | None = None) -> list[dict]:
     sql = "SELECT * FROM samples"
     args: list = []
     conds: list[str] = []
@@ -382,6 +403,15 @@ def list_samples(status: str | None = None, limit: int = 200, offset: int = 0,
     if country:
         conds.append("country = ?")
         args.append(normalize_country(country))
+    if labeled_by:
+        conds.append("labeled_by = ?")
+        args.append(labeled_by)
+    if ts_from is not None:
+        conds.append("COALESCE(labeled_at, created_at) >= ?")
+        args.append(float(ts_from))
+    if ts_to is not None:
+        conds.append("COALESCE(labeled_at, created_at) <= ?")
+        args.append(float(ts_to))
     if conds:
         sql += " WHERE " + " AND ".join(conds)
     sql += " ORDER BY id DESC LIMIT ? OFFSET ?"
@@ -540,40 +570,165 @@ def _attach_device_models(conn: sqlite3.Connection, devices: list[dict]) -> list
     return devices
 
 
+_ACTION_OF_STATUS = {"labeled": "label", "ignored": "ignore", "pending": "pending"}
+
+
+def _record_label_action(conn: sqlite3.Connection, sid: int, row: sqlite3.Row | None,
+                         status: str, username: str, detail: str, now: float) -> None:
+    """写入标注操作记录（谁在什么时间对哪个样本做了什么），供标注记录查询/审计。"""
+    action = _ACTION_OF_STATUS.get(status, status)
+    conn.execute(
+        """INSERT INTO label_records
+           (sample_id, kind, action, username, detail, device_id, country, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            sid,
+            (row["kind"] if row else "rec") or "rec",
+            action,
+            (username or "").strip()[:64],
+            (detail or "").strip()[:300],
+            (row["device_id"] if row else "") or "",
+            normalize_country(row["country"] if row else None),
+            now,
+        ),
+    )
+
+
 def label_sample(sid: int, correct_text: str, correct_color: str, status: str,
-                 boxes: str | None = None) -> dict | None:
+                 boxes: str | None = None, username: str = "",
+                 detail: str | None = None) -> dict | None:
+    now = time.time()
     sets = ["correct_text = ?", "correct_color = ?", "status = ?"]
     args: list = [correct_text, correct_color, status]
     if boxes is not None:
         sets.append("boxes = ?")
         args.append(boxes)
+    if status == "pending":
+        # 退回待标注：清空标注人/标注时间
+        sets += ["labeled_by = ''", "labeled_at = NULL"]
+    else:
+        sets += ["labeled_by = ?", "labeled_at = ?"]
+        args += [(username or "").strip(), now]
     args.append(sid)
     with _conn() as conn:
+        row = conn.execute("SELECT kind, device_id, country FROM samples WHERE id = ?", (sid,)).fetchone()
         cur = conn.execute(f"UPDATE samples SET {', '.join(sets)} WHERE id = ?", args)
         if cur.rowcount == 0:
             return None
+        if detail is None:
+            detail = f"{correct_text} {correct_color}".strip() or ("忽略" if status == "ignored" else "")
+        _record_label_action(conn, sid, row, status, username, detail, now)
     return get_sample(sid)
 
 
-def label_det_sample(sid: int, boxes: str, status: str = "labeled") -> dict | None:
+def label_det_sample(sid: int, boxes: str, status: str = "labeled", username: str = "",
+                     detail: str | None = None) -> dict | None:
     """保存目标检测样本的标注框（JSON 字符串），不改动车牌标注字段。"""
+    now = time.time()
+    sets = ["boxes = ?", "status = ?"]
+    args: list = [boxes, status]
+    if status == "pending":
+        sets += ["labeled_by = ''", "labeled_at = NULL"]
+    else:
+        sets += ["labeled_by = ?", "labeled_at = ?"]
+        args += [(username or "").strip(), now]
+    args.append(sid)
     with _conn() as conn:
-        cur = conn.execute(
-            "UPDATE samples SET boxes = ?, status = ? WHERE id = ?",
-            (boxes, status, sid),
-        )
+        row = conn.execute("SELECT kind, device_id, country FROM samples WHERE id = ?", (sid,)).fetchone()
+        cur = conn.execute(f"UPDATE samples SET {', '.join(sets)} WHERE id = ?", args)
         if cur.rowcount == 0:
             return None
+        if detail is None:
+            try:
+                detail = f"{len(json.loads(boxes))} 个框"
+            except Exception:
+                detail = ""
+        _record_label_action(conn, sid, row, status, username, detail, now)
     return get_sample(sid)
 
 
-def set_sample_status(sid: int, status: str) -> dict | None:
+def set_sample_status(sid: int, status: str, username: str = "",
+                      detail: str = "") -> dict | None:
     """只改样本状态，保留已有标注内容。"""
+    now = time.time()
     with _conn() as conn:
-        cur = conn.execute("UPDATE samples SET status = ? WHERE id = ?", (status, sid))
+        row = conn.execute("SELECT kind, device_id, country FROM samples WHERE id = ?", (sid,)).fetchone()
+        if not row:
+            return None
+        if status == "pending":
+            cur = conn.execute(
+                "UPDATE samples SET status = ?, labeled_by = '', labeled_at = NULL WHERE id = ?",
+                (status, sid),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE samples SET status = ?, labeled_by = ?, labeled_at = ? WHERE id = ?",
+                (status, (username or "").strip(), now, sid),
+            )
         if cur.rowcount == 0:
             return None
+        default_detail = "忽略" if status == "ignored" else ("退回待标注" if status == "pending" else "")
+        _record_label_action(conn, sid, row, status, username, detail or default_detail, now)
     return get_sample(sid)
+
+
+def list_label_records(username: str | None = None, kind: str | None = None,
+                       action: str | None = None, ts_from: float | None = None,
+                       ts_to: float | None = None, limit: int = 100,
+                       offset: int = 0) -> tuple[list[dict], int]:
+    """查询标注操作记录（按时间倒序），支持按标注人/类型/操作/时间范围过滤。"""
+    conds: list[str] = []
+    args: list = []
+    if username:
+        conds.append("r.username = ?")
+        args.append(username)
+    if kind:
+        conds.append("r.kind = ?")
+        args.append(kind)
+    if action:
+        conds.append("r.action = ?")
+        args.append(action)
+    if ts_from is not None:
+        conds.append("r.created_at >= ?")
+        args.append(float(ts_from))
+    if ts_to is not None:
+        conds.append("r.created_at <= ?")
+        args.append(float(ts_to))
+    where = (" WHERE " + " AND ".join(conds)) if conds else ""
+    with _conn() as conn:
+        total_row = conn.execute(f"SELECT COUNT(*) AS n FROM label_records r{where}", args).fetchone()
+        total = int(total_row["n"]) if total_row else 0
+        rows = conn.execute(
+            f"""SELECT r.id, r.sample_id, r.kind, r.action, r.username, r.detail,
+                       r.device_id, r.country, r.created_at,
+                       s.status AS sample_status, s.pred_text AS pred_text, s.pred_conf AS pred_conf
+                FROM label_records r LEFT JOIN samples s ON s.id = r.sample_id
+                {where}
+                ORDER BY r.created_at DESC, r.id DESC LIMIT ? OFFSET ?""",
+            args + [int(limit), int(offset)],
+        ).fetchall()
+    items = []
+    for row in rows:
+        item = dict(row)
+        item["sample_status"] = item.get("sample_status") or ""
+        items.append(item)
+    return items, total
+
+
+def list_labelers() -> list[str]:
+    """历史标注记录中出现过的标注人（按最近操作倒序去重）。"""
+    names: list[str] = []
+    seen: set[str] = set()
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT username FROM label_records WHERE username != '' ORDER BY created_at DESC LIMIT 500"
+        ).fetchall()
+    for row in rows:
+        name = str(row["username"] or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
 
 
 def delete_sample(sid: int) -> bool:
@@ -587,6 +742,80 @@ def delete_sample(sid: int) -> bool:
     except OSError:
         pass
     return True
+
+
+def _delete_sample_rows(rows: list[sqlite3.Row]) -> int:
+    """删除数据库记录与对应图片文件（rows 只含 id/image）。"""
+    ids = [int(r["id"]) for r in rows]
+    images = [str(r["image"] or "") for r in rows]
+    if not ids:
+        return 0
+    with _conn() as conn:
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            conn.execute(f"DELETE FROM samples WHERE id IN ({marks})", chunk)
+    for name in images:
+        if not name:
+            continue
+        try:
+            (SAMPLES_DIR / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return len(ids)
+
+
+def delete_samples(ids: list[int] | None = None, status: str | None = None,
+                   kind: str | None = None, device_id: str | None = None,
+                   country: str | None = None) -> int:
+    """批量删除样本，返回实际删除条数。
+
+    优先按 ids 列表删除；否则按 status / kind / device_id / country 条件删除
+    （至少需要一个条件，避免误删全表）。图片文件会一并删除。
+    """
+    if ids:
+        clean: list[int] = []
+        seen: set[int] = set()
+        for raw in ids:
+            try:
+                v = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if v > 0 and v not in seen:
+                seen.add(v)
+                clean.append(v)
+        if not clean:
+            return 0
+        rows: list[sqlite3.Row] = []
+        with _conn() as conn:
+            for i in range(0, len(clean), 500):
+                chunk = clean[i:i + 500]
+                marks = ",".join("?" * len(chunk))
+                rows.extend(conn.execute(
+                    f"SELECT id, image FROM samples WHERE id IN ({marks})", chunk
+                ).fetchall())
+        return _delete_sample_rows(rows)
+    conds: list[str] = []
+    args: list = []
+    if status:
+        conds.append("status = ?")
+        args.append(status)
+    if kind:
+        conds.append("kind = ?")
+        args.append(kind)
+    if device_id:
+        conds.append("device_id = ?")
+        args.append(device_id)
+    if country:
+        conds.append("country = ?")
+        args.append(normalize_country(country))
+    if not conds:
+        return 0
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT id, image FROM samples WHERE " + " AND ".join(conds), args
+        ).fetchall()
+    return _delete_sample_rows(rows)
 
 
 def counts(kind: str | None = None, country: str | None = None) -> dict:
