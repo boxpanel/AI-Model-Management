@@ -4,22 +4,19 @@ import asyncio
 import base64
 import io
 import json
-import os
 import re
 import shutil
 import struct
-import threading
 import zipfile
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from .auth import auth_service, ensure_default_user
 from . import labeling
-from . import pki
 from .database import Database
 from .datasets import DatasetService
 from .environment import get_environment
@@ -242,58 +239,6 @@ async def on_startup() -> None:
     created_pwd = ensure_default_user(db)
     if created_pwd:
         print(f"[VisionLab] 已创建默认账号 admin / {created_pwd}（请登录后立即修改密码）")
-    # 确保证书签发 Root CA 就绪（install.sh 已初始化时直接加载）
-    try:
-        ca_info = pki.info()
-        print(f"[VisionLab] HTTPS 证书签发已就绪（Root CA SHA256 {ca_info['sha256']}，安装说明页 /cert）")
-    except Exception as exc:
-        print(f"[VisionLab][警告] 初始化 HTTPS Root CA 失败: {exc}")
-    # 给服务器自身签发 HTTPS 证书（本地 Root CA 签发），并启动 HTTPS 监听
-    try:
-        srv_crt, srv_key = pki.ensure_server_cert()
-        srv_info = pki.server_info()
-        print(f"[VisionLab] 服务器 HTTPS 证书已就绪（SHA256 {srv_info['sha256']}，SAN={srv_info['sans']}）")
-        _start_pki_https_listener(srv_crt, srv_key)
-    except Exception as exc:
-        print(f"[VisionLab][警告] 服务器 HTTPS 证书签发/监听失败（HTTP 不受影响）: {exc}")
-
-
-_HTTPS_THREAD_STARTED = False
-
-
-def _start_pki_https_listener(cert_path: Path, key_path: Path) -> None:
-    """用 Root CA 签发的服务器证书启动 HTTPS 监听（默认 443，PKI_HTTPS_PORT=0 关闭）。"""
-    global _HTTPS_THREAD_STARTED
-    if _HTTPS_THREAD_STARTED:
-        return
-    raw = (os.getenv("PKI_HTTPS_PORT", "443") or "443").strip()
-    try:
-        port = int(raw)
-    except ValueError:
-        port = 443
-    if port <= 0:
-        return
-    try:
-        from uvicorn import Config, Server
-    except Exception as exc:
-        print(f"[VisionLab][警告] HTTPS 监听未启动（uvicorn 不可用）: {exc}")
-        return
-
-    def _run() -> None:
-        try:
-            # lifespan="off"：复用主 HTTP 服务的启动结果，避免重复执行 startup
-            cfg = Config(
-                app=app, host="0.0.0.0", port=port,
-                ssl_certfile=str(cert_path), ssl_keyfile=str(key_path),
-                lifespan="off", log_level="warning",
-            )
-            Server(cfg).run()
-        except BaseException as exc:
-            print(f"[VisionLab][警告] HTTPS 端口 {port} 监听失败（HTTP 仍可用）: {exc}")
-
-    _HTTPS_THREAD_STARTED = True
-    threading.Thread(target=_run, name="pki-https", daemon=True).start()
-    print(f"[VisionLab] HTTPS 监听已启动：https://<服务器IP>:{port}/（证书由本地 Root CA 签发，访问端需先安装根证书）")
 
 
 # ---------- 登录认证 ----------
@@ -460,7 +405,7 @@ async def user_delete(username: str, authorization: str | None = Header(default=
 
 # 业务接口鉴权：除登录/健康检查外，所有 /api/ 请求都需要 Bearer Token
 # 例外：边缘客户端（cctv 设备）上报/拉取模型的接口，改用 X-Cloud-Token 校验
-_DEVICE_POST_PATHS = ("/api/label/samples", "/api/label/devices/model", "/api/pki/sign")
+_DEVICE_POST_PATHS = ("/api/label/samples", "/api/label/devices/model")
 
 
 def _is_device_path(path: str, method: str) -> bool:
@@ -508,12 +453,6 @@ def _is_labeler_path(path: str, method: str) -> bool:
 @app.middleware("http")
 async def auth_middleware(request: Any, call_next: Any) -> Any:
     path = request.url.path
-    # 根证书/服务器证书下载与 info：手机/电脑安装信任前即可访问，无需登录
-    if request.method == "GET" and path in (
-        "/api/pki/root.crt", "/api/pki/root.pem", "/api/pki/info",
-        "/api/pki/server.crt", "/api/pki/server/info",
-    ):
-        return await call_next(request)
     if path.startswith("/api/") and path not in ("/api/login", "/api/health"):
         if _is_device_path(path, request.method):
             # 设备侧接口：配置了 CLOUD_TOKEN 时校验 X-Cloud-Token；
@@ -551,85 +490,6 @@ async def auth_middleware(request: Any, call_next: Any) -> Any:
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
-
-
-@app.get("/api/pki/info")
-async def pki_info() -> dict[str, Any]:
-    return pki.info()
-
-
-@app.get("/api/pki/root.crt")
-async def pki_root_cert() -> FileResponse:
-    """下载本地 Root CA 证书（手机/电脑装一次，设备 HTTPS 即免警告）。"""
-    path = pki.root_ca_path()
-    return FileResponse(
-        path,
-        media_type="application/x-x509-ca-cert",
-        filename="visionlab-root-ca.crt",
-        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
-    )
-
-
-@app.post("/api/pki/sign")
-async def pki_sign(payload: dict[str, Any]) -> dict[str, Any]:
-    """设备提交 CSR（含 IP/域名 SAN），由 Root CA 签发 HTTPS 服务器证书。"""
-    try:
-        return pki.sign_csr(str(payload.get("csr") or ""), str(payload.get("device_id") or ""))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-
-
-@app.get("/api/pki/server.crt")
-async def pki_server_cert() -> FileResponse:
-    """下载服务器自身的 HTTPS 证书（由本地 Root CA 签发）。"""
-    path, _ = pki.ensure_server_cert()
-    return FileResponse(
-        path,
-        media_type="application/x-x509-user-cert",
-        filename="visionlab-server.crt",
-        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
-    )
-
-
-@app.get("/api/pki/server/info")
-async def pki_server_info() -> dict[str, Any]:
-    """服务器自身 HTTPS 证书信息（SAN、指纹、有效期）。"""
-    return pki.server_info()
-
-
-@app.get("/cert", response_class=HTMLResponse)
-async def cert_page() -> HTMLResponse:
-    """根证书安装说明页（手机/电脑访问设备 HTTPS 地址前安装一次）。"""
-    info = pki.info()
-    fp = info["sha256"]
-    fp_fmt = " ".join(fp[i:i + 2].upper() for i in range(0, len(fp), 2))
-    return HTMLResponse(f"""<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>安装 VisionLab 根证书</title>
-<style>
-body{{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f4f6fb;color:#1d2939;}}
-.box{{max-width:640px;margin:32px auto;padding:24px 28px;background:#fff;border-radius:14px;box-shadow:0 8px 30px rgba(20,40,80,.08);}}
-h1{{font-size:20px;margin:0 0 8px;}} h2{{font-size:15px;margin:20px 0 8px;}}
-p,li{{font-size:14px;line-height:1.75;color:#43516a;}} code{{font-size:12px;background:#eef2f8;padding:2px 5px;border-radius:4px;word-break:break-all;}}
-.btn{{display:inline-block;margin:6px 0 4px;padding:10px 18px;background:#315eea;color:#fff;border-radius:9px;text-decoration:none;font-weight:600;}}
-.note{{background:#f7f9fd;border:1px solid #e4eaf5;border-radius:9px;padding:10px 14px;font-size:13px;color:#43516a;}}
-</style></head><body><div class="box">
-<h1>VisionLab 根证书安装</h1>
-<p>服务器自身（<code>https://服务器IP</code>）与设备（摄像头/雷达客户端，<code>https://设备IP:8443/</code>）的 HTTPS 证书均由本 Root CA 签发。首次访问前请在手机/电脑上安装一次下面的根证书，安装后浏览器不再提示「连接不安全」，服务器或设备换 IP 也无需重新安装。</p>
-<p><a class="btn" href="/api/pki/root.crt">下载根证书 visionlab-root-ca.crt</a></p>
-<p class="note">SHA-256 指纹：<br><code>{fp_fmt}</code><br>根证书主题：<code>{info["subject"]}</code></p>
-<h2>Windows</h2><p>双击下载的 <code>visionlab-root-ca.crt</code> → 安装证书 → 选择「本地计算机」→ 将所有证书放入下列存储 → 浏览 → 受信任的根证书颁发机构 → 完成 → 重启浏览器。</p>
-<h2>macOS</h2><p>双击证书导入「钥匙串访问」→ 打开「系统」钥匙串找到 <code>VisionLab Local Root CA</code> → 双击 → 信任 → 使用此证书时选「始终信任」。</p>
-<h2>iPhone / iPad</h2><p>用 Safari 打开本页并下载 → 允许下载描述文件 → 设置 → 已下载描述文件 → 安装；再到 设置 → 通用 → 关于本机 → 证书信任设置 → 打开对 <code>VisionLab Local Root CA</code> 的完全信任。</p>
-<h2>Android</h2><p>下载证书后打开：设置 → 安全（或「密码与安全」）→ 加密与凭据 → 安装证书 → CA 证书 → 选择下载的证书安装（不同品牌路径略有差异）。</p>
-</div></body></html>""")
-
-
-@app.get("/api/pki/root.pem")
-async def pki_root_pem() -> Response:
-    """根证书 PEM 文本（便于脚本/设备程序读取）。"""
-    return Response(content=pki.root_ca_pem(), media_type="application/x-pem-file")
 
 
 @app.get("/api/environment", response_model=EnvironmentResponse)
