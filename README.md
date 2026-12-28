@@ -24,6 +24,14 @@ YOLO 训练管理平台（AI Model Management）：基于 Web 的可视化 YOLO 
   - 一键检测 Python / Ultralytics / CUDA / GPU 环境
   - 实时硬件监控（CPU / 内存 / 多 GPU 使用率）
 
+## 🔐 设备 HTTPS 证书（PKI）
+
+- 服务首次使用会在 `label_data/pki/` 生成并保存本地 Root CA（`root_ca.crt` / `root_ca.key`；`label_data/` 已在 `.gitignore`，私钥不会进仓库，可用环境变量 `PKI_DIR` 修改目录）
+- 边缘设备（aibox-cctv-rader 客户端）启动时自动生成私钥 + CSR，调用 `POST /api/pki/sign` 换取由 Root CA 签发的服务器证书；SAN 仅允许 IP、`localhost`、单标签主机名及 `PKI_ALLOWED_DOMAINS`（逗号分隔）白名单内的域名
+- 手机/电脑访问设备 HTTPS 前安装一次根证书：`GET /cert`（安装说明页）、`GET /api/pki/root.crt`（下载证书）、`GET /api/pki/info`（指纹等信息）
+- 根证书有效期 10 年；设备证书默认 365 天（环境变量 `PKI_LEAF_DAYS`）。设备换 IP 会自动重签，使用方无需重新安装根证书
+- 设备接口鉴权沿用 `CLOUD_TOKEN`（若服务端设置 `CLOUD_TOKEN`，设备端需配置一致的 `CLOUD_TOKEN`）
+
 ## 📁 目录结构
 
 ```

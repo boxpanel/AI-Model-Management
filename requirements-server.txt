@@ -9,3 +9,5 @@ nvidia-ml-py>=12.535.0
 # 图像处理
 opencv-python-headless>=4.9.0
 numpy>=1.24.0
+# 设备 HTTPS 证书签发（本地 Root CA + CSR 签发）
+cryptography>=41.0
