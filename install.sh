@@ -231,6 +231,22 @@ echo "  - 创建默认工作目录（runs / datasets / uploads）…"
 mkdir -p "$SCRIPT_DIR/runs" "$SCRIPT_DIR/datasets" "$SCRIPT_DIR/uploads"
 echo "  - 工作目录就绪"
 
+# ---------- 初始化 HTTPS 证书签发（本地 Root CA） ----------
+# 安装时即生成 Root CA（label_data/pki/root_ca.crt / root_ca.key），
+# 服务启动后即可为设备签发证书：POST /api/pki/sign、GET /api/pki/root.crt、GET /cert
+echo "  - 初始化 HTTPS 证书签发（本地 Root CA）…"
+PKI_FP="$("$VENV_PY" -c '
+import sys
+sys.path.insert(0, ".")
+from server import pki
+print(pki.info()["sha256"])
+' 2>/dev/null || true)"
+if [ -n "$PKI_FP" ]; then
+  echo "  - Root CA 就绪（SHA256 ${PKI_FP}）"
+else
+  echo "  [警告] Root CA 初始化失败（服务首次启动时会重试；请确认 cryptography 已安装）"
+fi
+
 # ---------- 询问安装配置（端口 / 账号 / 密码） ----------
 # 提示用 printf 输出（read -p 在 curl|bash 管道下不显示提示）；
 # 优先从 /dev/tty 读取（管道执行时 stdin 不可交互）；60 秒无输入则用默认值；
@@ -383,6 +399,11 @@ if [ -z "$SERVER_IP" ]; then SERVER_IP="localhost"; fi
 echo "  页面地址:   http://${SERVER_IP}:${SERVER_PORT}"
 echo "  本机访问:   http://127.0.0.1:${SERVER_PORT}"
 echo ""
+echo "  HTTPS 证书签发: 已就绪（Root CA SHA256 ${PKI_FP:-见 label_data/pki/root_ca.crt}）"
+echo "    根证书下载:   http://${SERVER_IP}:${SERVER_PORT}/api/pki/root.crt"
+echo "    安装说明页:   http://${SERVER_IP}:${SERVER_PORT}/cert"
+echo "    设备接入:     客户端安装/启动时填写本服务器地址即自动申请证书（换 IP 自动重签，无需重装根证书）"
+echo ""
 echo "  登录账号:   ${ADMIN_USER}"
 echo "  登录密码:   ${ADMIN_PWD}"
 echo "  （请登录后立即在「设置」页修改密码）"
@@ -463,6 +484,9 @@ START_OK=0
 for i in $(seq 1 60); do
   if curl -fsS "http://127.0.0.1:${SERVER_PORT}/api/health" >/dev/null 2>&1; then
     echo "  服务已启动 ✓  页面地址: http://${SERVER_IP}:${SERVER_PORT}"
+    if curl -fsS "http://127.0.0.1:${SERVER_PORT}/api/pki/info" >/dev/null 2>&1; then
+      echo "  证书签发接口: 已就绪 ✓（/api/pki/sign，安装说明页 /cert）"
+    fi
     START_OK=1
     break
   fi

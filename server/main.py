@@ -240,6 +240,12 @@ async def on_startup() -> None:
     created_pwd = ensure_default_user(db)
     if created_pwd:
         print(f"[VisionLab] 已创建默认账号 admin / {created_pwd}（请登录后立即修改密码）")
+    # 确保证书签发 Root CA 就绪（install.sh 已初始化时直接加载）
+    try:
+        ca_info = pki.info()
+        print(f"[VisionLab] HTTPS 证书签发已就绪（Root CA SHA256 {ca_info['sha256']}，安装说明页 /cert）")
+    except Exception as exc:
+        print(f"[VisionLab][警告] 初始化 HTTPS Root CA 失败: {exc}")
 
 
 # ---------- 登录认证 ----------
