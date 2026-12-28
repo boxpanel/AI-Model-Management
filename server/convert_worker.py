@@ -666,11 +666,14 @@ def _rknn_config(rknn_obj: Any, platform: str, prep: dict) -> None:
         mean_values=[prep["mean"]],
         std_values=[prep["std"]],
         target_platform=platform,
-        # rknn-toolkit2 2.3.2 的 fuse_mul_into_sdpa 融合规则对含 SDPA 注意力
-        # 模块的模型（如 YOLOv11）有 bug，构建时报
-        # TypeError: only 0-dimensional arrays can be converted to Python scalars，
-        # 官方提示通过 disable_rules 禁用该规则
-        disable_rules=["fuse_mul_into_sdpa"],
+        # rknn-toolkit2 的 sdpa 融合规则对含 SDPA 注意力模块的模型有 bug，
+        # 构建时报 TypeError / IndexError（如 YOLOv11/YOLO26n-pose），官方提示通过
+        # disable_rules 禁用这些融合规则
+        disable_rules=[
+            "fuse_mul_into_sdpa",
+            "fuse_exmatmul_add_mul_exsoftmax13_exmatmul_to_sdpa",
+            "fuse_matmul_add_mul_softmax_matmul_to_sdpa",
+        ],
     )
     if rc != 0:
         raise RuntimeError("配置 RKNN 参数失败")

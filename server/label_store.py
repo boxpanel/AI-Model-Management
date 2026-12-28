@@ -37,7 +37,7 @@ DEFAULT_DET_CLASSES = [
     ("road_sign", "路牌"),
 ]
 
-# 车牌检测（YOLO-pose）固定两类，顺序必须与 yolo26s-plate-detect.pt 的标签一致：
+# 车牌检测（YOLO-pose）固定两类，顺序必须与 yolo26n-plate-detect.pt 的标签一致：
 # 0=单层 1=双层。改顺序会让训练标签错位，所以不允许增删
 DEFAULT_PDET_CLASSES = [
     ("single", "单层"),

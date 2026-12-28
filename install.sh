@@ -172,7 +172,7 @@ else
 fi
 
 # ---------- 4. 创建并配置训练 Conda 环境 ----------
-# YOLO26 为「云端管理」（采集 → 标注 → 训练）固定使用的模型环境（yolo26s.pt / yolo26s-plate-detect.pt）
+# YOLO26 为「云端管理」（采集 → 标注 → 训练）固定使用的模型环境（yolo26s.pt / yolo26n-plate-detect.pt）
 MODEL_ENVS=("YOLOv11" "YOLOv8" "YOLOv5" "YOLO26")
 echo "[4/6] 创建训练 Conda 环境（${MODEL_ENVS[*]}，Python 3.11）…"
 for ENV_NAME in "${MODEL_ENVS[@]}"; do

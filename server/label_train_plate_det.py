@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """车牌检测模型（YOLO-pose）微调：基于服务端基座权重
-（默认 models/yolo26s-plate-detect.pt）继续训练。
+（默认 models/yolo26n-plate-detect.pt）继续训练。
 
 由云端服务以子进程方式启动：python -m cloud.train_plate_det --job <job_id>
 标注格式：每个车牌一个条目，cls 为 single / double，bbox 为归一化
@@ -25,7 +25,8 @@ import cv2
 from . import label_rules as rules, label_store as store
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_BASE_WEIGHTS = BASE_DIR / "models" / "yolo26s-plate-detect.pt"
+DEFAULT_BASE_WEIGHTS = BASE_DIR / "models" / "yolo26n-plate-detect.pt"
+LEGACY_BASE_WEIGHTS = BASE_DIR / "models" / "yolo26s-plate-detect.pt"
 
 
 def _log(jid: int, lines: list[str], msg: str) -> None:
@@ -228,6 +229,8 @@ def main() -> int:
         base_path = Path(base_weights) if base_weights else DEFAULT_BASE_WEIGHTS
         if not base_path.is_absolute():
             base_path = BASE_DIR / base_path
+        if not base_path.exists() and base_path == DEFAULT_BASE_WEIGHTS:
+            base_path = LEGACY_BASE_WEIGHTS
         if not base_path.exists():
             raise RuntimeError(f"基础权重不存在：{base_path}")
         _log(jid, lines, f"加载基础权重 {base_path.name}")

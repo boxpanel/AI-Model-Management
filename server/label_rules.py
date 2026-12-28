@@ -18,7 +18,7 @@ DET_CLASSES = [
     "traffic light", "stop sign", "road_sign",
 ]
 
-# 车牌检测（YOLO-pose）类别，顺序与 yolo26s-plate-detect.pt 一致：0=单层 1=双层
+# 车牌检测（YOLO-pose）类别，顺序与 yolo26n-plate-detect.pt 一致：0=单层 1=双层
 PLATE_DET_CLASSES = ["single", "double"]
 
 _CHAR_ID = {ch: i for i, ch in enumerate(PLATE_CHARS)}

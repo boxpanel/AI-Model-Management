@@ -2,7 +2,7 @@
 """一键发布内置模型与现成边缘产物（rknn / onnx）。
 
 用途：刚部署好的云端服务还没有激活模型时，把项目自带的 3 个基础权重
-（yolo26s.pt / yolo26s-plate-detect.pt / plate_rec_color.pth）登记并激活，
+（yolo26s.pt / yolo26n-plate-detect.pt / plate_rec_color.pth）登记并激活，
 并把已经生成好的 RKNN/ONNX 产物（连同 meta.json）登记到 model_artifacts，
 盒子新代码即可在 60 秒内自动拉取热加载。
 
@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # (version, kind, 默认权重文件名, 默认指标)
 SOURCES = [
     ("det-yolo26s-640.pt", "det", "yolo26s.pt", {"imgsz": 640}),
-    ("pdet-yolo26s-plate-detect.pt", "pdet", "yolo26s-plate-detect.pt", {"imgsz": 640}),
+    ("pdet-yolo26n-plate-detect.pt", "pdet", "yolo26n-plate-detect.pt", {"imgsz": 640}),
     ("rec-plate_rec_color", "rec", "plate_rec_color.pth", {}),
 ]
 

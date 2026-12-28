@@ -3272,7 +3272,7 @@
       lbEl('lb-tr-lr').value = isDet ? 0.001 : 0.0001;
       lbEl('lb-tr-batch').value = isDet ? 8 : 16;
       lbEl('lb-tr-version').placeholder = kind === 'pdet' ? 'pdet-YYYYmmdd' : isDet ? 'det-YYYYmmdd' : 'rec-YYYYmmdd';
-      lbEl('lb-tr-base').placeholder = kind === 'pdet' ? 'models/yolo26s-plate-detect.pt' : 'models/yolo26s.pt';
+      lbEl('lb-tr-base').placeholder = kind === 'pdet' ? 'models/yolo26n-plate-detect.pt' : 'models/yolo26s.pt';
     }
 
     async function startLbTrain() {

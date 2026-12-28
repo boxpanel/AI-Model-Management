@@ -583,7 +583,7 @@ def _resolve_worker_env() -> tuple[str, str]:
     """训练子进程使用的 Conda 环境与解释器：与平台训练一致，优先使用 Conda 训练环境，
     未找到时回退到当前解释器（Web 服务 venv 需自带 torch/cv2 才能训练）。
 
-    云端管理固定使用 YOLO26 系列模型（yolo26s.pt / yolo26s-plate-detect.pt），
+    云端管理固定使用 YOLO26 系列模型（yolo26n.pt / yolo26n-plate-detect.pt），
     因此优先解析 YOLO26 环境，其次平台已激活环境，最后回退 YOLOv11 等通用训练环境。
     返回 (环境名, Python 路径)，回退当前解释器时环境名为空。"""
     try:
